@@ -346,13 +346,19 @@ main(int argc, char **argv)
                 host_attention = 1;
                 query_sent = 1;
             }
-            /* Get Configuration checks the primary defect map on its first
-             * successful drive access. Stop at the media engine boundary. */
-            if (query_sent && test_drive == 1 && cpu.mPC == 0x1300) {
-                printf("Firmware reached media read after seek to cylinder %u\n",
-                       sought_cylinder);
+            /* Follow the defect-map read through media setup to its first
+             * status poll. Shadow RAM still supplies the register readback. */
+            if (query_sent && test_drive == 1 && cpu.mPC == 0x1366) {
+                printf("Defect-map seek cylinder %u; media request %02x/%02x; "
+                       "buffer offset %04x\n", sought_cylinder, shadow[0x4078],
+                       shadow[0x4079], sector_buffer.write_address);
+                printf("Media address registers: %02x %02x %02x %02x\n",
+                       shadow[0x40e1], shadow[0x40e2], shadow[0x40e3], shadow[0x40e4]);
                 return seek_requests == 1 && sought_cylinder == 580
                     && command_index == 2 && !response_count
+                    && shadow[0x4078] == 0x16 && shadow[0x4079] == 0x17
+                    && sector_buffer.write_address == 0x2001
+                    && memcmp(shadow + 0x40e1, "\x00\x00\x00\x20", 4) == 0
                     ? EXIT_SUCCESS : EXIT_FAILURE;
             }
             if (query_sent && response_isr && response_count
