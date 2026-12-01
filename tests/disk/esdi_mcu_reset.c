@@ -100,6 +100,9 @@ static int test_drive;
 static int drive_active;
 static unsigned serial_bit;
 static unsigned config_requests;
+static unsigned seek_requests;
+static uint16_t sought_cylinder;
+static int reply_pending;
 static uint32_t serial_command;
 static uint32_t serial_reply;
 static uint8_t p3_latch;
@@ -124,7 +127,7 @@ drive_p3_write(struct em8051 *cpu, uint8_t address)
     p3_latch = value;
     if (!drive_active || test_drive != 1)
         return;
-    if (!(value & 0x20) && serial_bit == 34) {
+    if (!(value & 0x20) && (serial_bit == 34 || (serial_bit == 17 && !reply_pending))) {
         serial_bit = 0;
         serial_command = 0;
     }
@@ -137,18 +140,26 @@ drive_p3_write(struct em8051 *cpu, uint8_t address)
             static const uint16_t commands[] = {0x3100, 0x3300, 0x3600, 0x3000,
                                                  0x3700, 0x3800, 0x3500};
             static const uint16_t replies[] = {583, 7, 35, 0, 0, 0, 600};
-            unsigned index = config_requests;
+            uint16_t command = serial_command >> 1;
             unsigned parity = 1;
-            if (index >= sizeof(commands) / sizeof(commands[0])
-                || (serial_command >> 1) != commands[index]) {
-                fprintf(stderr, "Unexpected drive command %04x\n",
-                        (unsigned)(serial_command >> 1));
-                exit(EXIT_FAILURE);
-            }
             for (unsigned bits = serial_command; bits; bits >>= 1)
                 parity ^= bits & 1;
             if (parity)
                 exit(EXIT_FAILURE);
+            if (!(command & 0xf000) && config_requests == 7) {
+                seek_requests++;
+                sought_cylinder = command;
+                reply_pending = 0;
+                printf("ESDI seek cylinder %u\n", command);
+                return;
+            }
+            unsigned index = config_requests;
+            if (index >= sizeof(commands) / sizeof(commands[0])
+                || command != commands[index]) {
+                fprintf(stderr, "Unexpected drive command %04x\n", command);
+                exit(EXIT_FAILURE);
+            }
+            reply_pending = 1;
             parity = 1;
             for (unsigned bits = replies[index]; bits; bits >>= 1)
                 parity ^= bits & 1;
@@ -332,10 +343,17 @@ main(int argc, char **argv)
                 if (valid != (test_drive == 1)
                     || config_requests != (test_drive == 1 ? 7u : 0u))
                     return EXIT_FAILURE;
-                if (test_drive == 1)
-                    return EXIT_SUCCESS;
                 host_attention = 1;
                 query_sent = 1;
+            }
+            /* Get Configuration checks the primary defect map on its first
+             * successful drive access. Stop at the media engine boundary. */
+            if (query_sent && test_drive == 1 && cpu.mPC == 0x1300) {
+                printf("Firmware reached media read after seek to cylinder %u\n",
+                       sought_cylinder);
+                return seek_requests == 1 && sought_cylinder == 580
+                    && command_index == 2 && !response_count
+                    ? EXIT_SUCCESS : EXIT_FAILURE;
             }
             if (query_sent && response_isr && response_count
                 && response_count == (response_words[0] >> 8)) {
@@ -343,6 +361,8 @@ main(int argc, char **argv)
                 for (unsigned index = 0; index < response_count; index++)
                     printf(" %04x", response_words[index]);
                 puts("");
+                if (test_drive == 1)
+                    return EXIT_FAILURE;
                 static const uint16_t pc004_failure[] = {
                     0x0709, 0x0c00, 0x1816, 0x0141, 0, 0, 0xc3c4
                 };
@@ -352,6 +372,9 @@ main(int argc, char **argv)
             }
             tick(&cpu);
         }
+        if (test_drive)
+            fprintf(stderr, "Drive test timed out: PC=%04x ISR=%02x words=%u\n",
+                    cpu.mPC, response_isr, response_count);
         return diagnostic_failure ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     cpu.xread = bus_read;
