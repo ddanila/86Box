@@ -1290,17 +1290,16 @@ esdi_firmware_dma(esdi_t *dev)
     esdi_mca_board_t *board = dev->board;
     uint8_t mode = board->shadow[0x4053];
     bool buffer_command = (board->mailbox.interrupt_status & 0xe0) == 0xe0;
-    unsigned blocks = buffer_command ? (unsigned)board->shadow[0x405f] + 1 : 1;
+    unsigned blocks = buffer_command ? (unsigned)board->shadow[0x405f] + 1 : dev->firmware_block_count;
     if (!dev->firmware_transfer_ready || dev->firmware_dma_done
         || !(dev->basic_ctrl & CTRL_DMA_ENA) || !(dev->pos_regs[2] & 1)
         || dev->dma < 0 || (mode != 0xd8 && mode != 0x44) || blocks > 32
-        || (!buffer_command && dev->firmware_block_count != 1)
-        || (!buffer_command && mode == 0xd8 && (!board->map_delivered
-                                || board->media_defect_map || board->media_error)))
+        || !blocks || (!buffer_command && mode == 0x44 && blocks != 1)
+        || (!buffer_command && mode == 0xd8 && (board->read_sectors < blocks || board->media_error)))
         return;
 
     /* For the buffer command 405F is the requested extent. Disk reads
-       currently stage one decoded sector before the DMA sequencer starts. */
+       stage decoded sectors before the DMA sequencer starts. */
     unsigned limit = blocks * 256;
     bool terminal_count = false;
     for (unsigned burst = 0; burst < 16 && dev->firmware_dma_words < limit; burst++) {
@@ -1497,6 +1496,7 @@ esdi_write(uint16_t port, uint8_t val, void *priv)
                 dev->board->media_writing = false;
                 dev->board->media_error = false;
                 dev->board->map_delivered = false;
+                dev->board->read_sectors = 0;
                 dev->board->map_read_active = false;
                 dev->firmware_receiving = true;
                 dev->firmware_command_words = 0;

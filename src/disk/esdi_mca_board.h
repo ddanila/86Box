@@ -44,6 +44,7 @@ typedef struct {
     bool media_error;
     uint32_t media_address;
     unsigned media_unit;
+    unsigned read_sectors;
     void *media_opaque;
     bool (*read_sector)(void *opaque, unsigned unit, uint32_t address, uint8_t *sector);
     bool (*write_sector)(void *opaque, unsigned unit, uint32_t address, uint8_t *sector);
@@ -137,23 +138,31 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
             return 0x10;
         if (!board->map_delivered) {
             uint8_t sector[512] = {0};
-            unsigned offset = (board->buffer.write_address - 1) & 0x3fff;
+            unsigned offset = board->media_defect_map
+                ? (board->buffer.write_address - 1) & 0x3fff
+                : (board->read_sectors * 512) & 0x3fff;
             if (board->media_defect_map) {
                 memcpy(sector, "SEC", 3);
                 sector[511] = (uint8_t)-('S' + 'E' + 'C');
-            } else if (!board->read_sector
+            } else if (board->read_sectors >= sizeof(board->buffer.bytes) / sizeof(sector)
+                || !board->read_sector
                 || !board->read_sector(board->media_opaque, board->media_unit,
                                        board->media_address, sector)) {
                 board->media_error = true;
             }
-            if (!board->media_error)
+            if (!board->media_error) {
                 for (unsigned byte = 0; byte < sizeof(sector); byte++)
                     board->buffer.bytes[(offset + byte) & 0x3fff] = sector[byte];
+                if (!board->media_defect_map)
+                    board->read_sectors++;
+            }
             board->map_delivered = true;
         }
         return board->media_error ? 0x44 : 0x40;
     }
-    if (board->map_read_active && address == 0x407f && board->media_header_bytes < 5) {
+    if (board->map_read_active && !board->media_writing && address == 0x407f) {
+        if (board->media_header_bytes == 5)
+            return 0x80;
         unsigned index = board->media_header_bytes++;
         return index ? board->shadow[0x40e5 - index] : 0;
     }
@@ -188,7 +197,7 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
 {
     esdi_mca_board_t *board = (esdi_mca_board_t *)cpu;
     board->shadow[address] = value;
-    if (!board->map_read_active && board->drive_lines_enabled && !board->missing_complete
+    if (board->drive_lines_enabled && !board->missing_complete
         && address == 0x4079 && value == 0x17 && board->shadow[0x4078] == 0x16
         && esdi_mca_drive_selected(board)) {
         unsigned unit = esdi_mca_drive_index(cpu->mSFR[REG_P1]);
@@ -198,7 +207,10 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
         uint8_t flags = board->shadow[0x40e4];
         bool defect_map = flags == 0x20 && board->drives[unit].cylinders > 3
                        && board->drives[unit].cylinder == board->drives[unit].cylinders - 3;
-        if (defect_map || (flags == 0 && board->read_sector)) {
+        bool next_read = !defect_map && !board->media_writing
+                      && board->map_delivered && board->media_address != rba;
+        if ((!board->map_read_active || next_read)
+            && (defect_map || (flags == 0 && board->read_sector))) {
             board->map_read_active = true;
             board->map_delivered = false;
             board->media_error = false;
