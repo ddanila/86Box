@@ -84,10 +84,29 @@ static int model_ecc;
 static int model_buffer;
 static esdi_mca_buffer_t sector_buffer;
 
+/* MCU-side mailbox fixture. The host drains the reset word before it
+ * presents EOI. Keep the two directions of the attention latch separate. */
+static int test_mailbox;
+static int reset_observed;
+static int host_attention;
+
+static uint8_t
+mailbox_p3(struct em8051 *cpu, uint8_t address)
+{
+    (void)address;
+    return (cpu->mSFR[REG_P3] & ~4) | (host_attention ? 4 : 0);
+}
+
 static void
 shadow_write(struct em8051 *cpu, uint16_t address, uint8_t value)
 {
     shadow[address] = value;
+    if (test_mailbox && address == 0xc003 && !reset_observed) {
+        printf("Reset mailbox ISR=%02x status=%02x%02x\n",
+               value, shadow[0xc001], shadow[0xc000]);
+        reset_observed = value == 0xea && shadow[0xc000] == 0
+            && shadow[0xc001] == 1;
+    }
     if (model_buffer && (address >> 8) == 0x40)
         esdi_mca_buffer_write(&sector_buffer, address & 0xff, value);
     if (model_ecc && address >= 0x4071 && address <= 0x4077)
@@ -105,6 +124,12 @@ shadow_write(struct em8051 *cpu, uint16_t address, uint8_t value)
 static uint8_t
 shadow_read(struct em8051 *cpu, uint16_t address)
 {
+    if (test_mailbox && address == 0xc005)
+        return host_attention ? 1 : 0;
+    if (test_mailbox && address == 0xc003 && host_attention) {
+        host_attention = 0;
+        return 0xe2;
+    }
     if (model_ecc && (address == 0x4072 || address == 0x4073))
         return esdi_mca_ecc_read(&ecc, address - 0x4070);
     if (model_buffer && address == 0x4070)
@@ -131,6 +156,8 @@ main(int argc, char **argv)
     const int trace_asic = argc == 3 && strcmp(argv[2], "--trace-asic") == 0;
     model_ecc = argc == 3 && strcmp(argv[2], "--test-ecc") == 0;
     model_buffer = argc == 3 && strcmp(argv[2], "--test-board-post") == 0;
+    test_mailbox = argc == 3 && strcmp(argv[2], "--test-reset-mailbox") == 0;
+    model_buffer |= test_mailbox;
     model_ecc |= model_buffer;
     if (argc != 2 && !trace_asic && !model_ecc)
         return EXIT_FAILURE;
@@ -147,12 +174,14 @@ main(int argc, char **argv)
     if (trace_asic || model_ecc) {
         cpu.xread = shadow_read;
         cpu.xwrite = shadow_write;
+        cpu.sfrread[REG_P3] = test_mailbox ? mailbox_p3 : NULL;
         reset(&cpu, false);
+        int eoi_sent = 0;
         int failed_substep = 0;
         for (unsigned cycle = 0; cycle < 10000000; cycle++) {
             if (cpu.mPC >= sizeof(rom))
                 return EXIT_FAILURE;
-            if (model_buffer && cpu.mPC == 0x0c74) {
+            if (model_buffer && !test_mailbox && cpu.mPC == 0x0c74) {
                 puts("Firmware passed local board POST");
                 return EXIT_SUCCESS;
             }
@@ -176,6 +205,14 @@ main(int argc, char **argv)
                 diagnostic_failure = cpu.mSFR[REG_ACC] == 6
                     && cpu.mSFR[REG_B] == 0;
                 break;
+            }
+            if (test_mailbox && reset_observed && !eoi_sent) {
+                host_attention = 1;
+                eoi_sent = 1;
+            }
+            if (test_mailbox && eoi_sent && !host_attention && cpu.mPC == 0x0120) {
+                puts("Firmware accepted reset EOI and entered drive initialization");
+                return EXIT_SUCCESS;
             }
             tick(&cpu);
         }
