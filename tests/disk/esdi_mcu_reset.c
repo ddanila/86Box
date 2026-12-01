@@ -8,6 +8,7 @@
 #include "../../src/disk/emu8051/emu8051.h"
 #include "../../src/disk/esdi_mca_ecc.h"
 #include "../../src/disk/esdi_mca_buffer.h"
+#include "../../src/disk/esdi_mca_mailbox.h"
 
 static int observed;
 static int expected;
@@ -88,7 +89,7 @@ static esdi_mca_buffer_t sector_buffer;
  * presents EOI. Keep the two directions of the attention latch separate. */
 static int test_mailbox;
 static int reset_observed;
-static uint8_t host_attention;
+static esdi_mca_mailbox_t mailbox;
 static unsigned command_index;
 static int command_pending;
 static uint8_t response_isr;
@@ -176,7 +177,7 @@ static uint8_t
 mailbox_p3(struct em8051 *cpu, uint8_t address)
 {
     (void)address;
-    uint8_t pins = (cpu->mSFR[REG_P3] & ~4) | (host_attention ? 4 : 0);
+    uint8_t pins = (cpu->mSFR[REG_P3] & ~4) | (mailbox.attention_pending ? 4 : 0);
     if (drive_active) {
         pins &= ~0x19;
         if ((pins & 0x20) && test_drive == 1) {
@@ -213,17 +214,12 @@ shadow_write(struct em8051 *cpu, uint16_t address, uint8_t value)
         && shadow[0x4078] == 0x16 && sought_cylinder == 580 && !media_active) {
         media_active = 1;
     }
-    if (test_mailbox && address == 0xc003 && !reset_observed) {
-        printf("Reset mailbox ISR=%02x status=%02x%02x\n",
-               value, shadow[0xc001], shadow[0xc000]);
-        reset_observed = value == 0xea && shadow[0xc000] == 0
-            && shadow[0xc001] == 1;
-    }
-    if (test_drive && command_index == 2) {
-        if (address == 0xc003)
-            response_isr = value;
-        if (address == 0xc001 && response_count < 16)
-            response_words[response_count++] = ((uint16_t)value << 8) | shadow[0xc000];
+    if (test_mailbox && address >= 0xc000 && address <= 0xc005) {
+        if (address == 0xc001 && mailbox.status_full) {
+            fputs("Firmware overwrote unread mailbox status\n", stderr);
+            exit(EXIT_FAILURE);
+        }
+        esdi_mca_mailbox_write(&mailbox, address - 0xc000, value);
     }
     if (model_buffer && (address >> 8) == 0x40)
         esdi_mca_buffer_write(&sector_buffer, address & 0xff, value);
@@ -254,21 +250,10 @@ shadow_read(struct em8051 *cpu, uint16_t address)
         unsigned index = media_header_bytes++;
         return index ? shadow[0x40e5 - index] : 0;
     }
-    if (test_mailbox && address == 0xc005)
-        return (host_attention ? 1 : 0)
-             | ((command_pending && command_index < 2) ? 8 : 0);
-    if (test_mailbox && address == 0xc003 && host_attention) {
-        uint8_t attention = host_attention;
-        host_attention = 0;
-        command_pending |= attention == 1;
-        return attention;
-    }
-    if (test_drive && command_pending && command_index < 2
-        && (address == 0xc000 || address == 0xc001)) {
-        uint16_t word = config_command[command_index];
-        if (address == 0xc001)
-            command_index++;
-        return address == 0xc001 ? word >> 8 : word & 0xff;
+    if (test_mailbox && address >= 0xc000 && address <= 0xc005) {
+        if (address == 0xc003 && mailbox.attention_pending && mailbox.attention == 1)
+            command_pending = 1;
+        return esdi_mca_mailbox_read(&mailbox, address - 0xc000);
     }
     if (model_ecc && (address == 0x4072 || address == 0x4073))
         return esdi_mca_ecc_read(&ecc, address - 0x4070);
@@ -330,6 +315,7 @@ main(int argc, char **argv)
         int eoi_sent = 0;
         int failed_substep = 0;
         int query_sent = 0;
+        unsigned status_wait = 0;
         for (unsigned cycle = 0; cycle < 10000000; cycle++) {
             if (cpu.mPC >= sizeof(rom))
                 return EXIT_FAILURE;
@@ -358,11 +344,38 @@ main(int argc, char **argv)
                     && cpu.mSFR[REG_B] == 0;
                 break;
             }
+            if (test_mailbox && mailbox.interrupt_pending) {
+                if (!reset_observed) {
+                    printf("Reset mailbox ISR=%02x status=%04x\n",
+                           mailbox.interrupt_status, mailbox.status);
+                    if (mailbox.interrupt_status != 0xea || !mailbox.status_full
+                        || mailbox.status != 0x0100)
+                        return EXIT_FAILURE;
+                    reset_observed = 1;
+                    mailbox.status_full = false;
+                } else {
+                    response_isr = mailbox.interrupt_status;
+                }
+                mailbox.interrupt_pending = false;
+            }
             if (test_mailbox && reset_observed && !eoi_sent) {
-                host_attention = 0xe2;
+                mailbox.attention = 0xe2;
+                mailbox.attention_pending = true;
                 eoi_sent = 1;
             }
-            if (test_mailbox && !drive_active && eoi_sent && !host_attention && cpu.mPC == 0x0120) {
+            if (command_pending && command_index < 2 && !mailbox.command_full) {
+                mailbox.command = config_command[command_index++];
+                mailbox.command_full = true;
+            }
+            /* Let a word remain full across several MCU instructions. */
+            if (query_sent && mailbox.status_full && ++status_wait == 32) {
+                status_wait = 0;
+                if (response_count >= sizeof(response_words) / sizeof(response_words[0]))
+                    return EXIT_FAILURE;
+                response_words[response_count++] = mailbox.status;
+                mailbox.status_full = false;
+            }
+            if (test_mailbox && !drive_active && eoi_sent && !mailbox.attention_pending && cpu.mPC == 0x0120) {
                 puts("Firmware accepted reset EOI and entered drive initialization");
                 if (!test_drive)
                     return EXIT_SUCCESS;
@@ -376,7 +389,8 @@ main(int argc, char **argv)
                 if (valid != (test_drive == 1)
                     || config_requests != (test_drive == 1 ? 7u : 0u))
                     return EXIT_FAILURE;
-                host_attention = 1;
+                mailbox.attention = 1;
+                mailbox.attention_pending = true;
                 query_sent = 1;
             }
             if (query_sent && response_isr && response_count
