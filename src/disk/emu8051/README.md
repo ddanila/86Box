@@ -10,8 +10,8 @@ It also uses the existing 90X8969 and 90X8970 x86 option ROMs. The controller
 uses the Adapter/A POS layout and maps guest I/O to the MCU mailbox. The
 clock currently assumes a 12 MHz oscillator. An attached image supplies
 geometry for serial configuration. For discovery, the media engine
-synthesizes a decoded, empty primary defect map. General media transfers
-and DMA still need implementation.
+synthesizes a decoded, empty primary defect map. The firmware buffer commands support DMA to and from all 16 KiB of
+adapter RAM. General media transfers still need implementation.
 
 The controller setting `missing_complete=1` makes attached drives
 assert Ready while withholding Command Complete. The original firmware

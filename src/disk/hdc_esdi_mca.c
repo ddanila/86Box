@@ -117,6 +117,9 @@ typedef struct esdi_t {
     esdi_mca_board_t *board;
     uint8_t firmware_rom[16384];
     int firmware_booting;
+    bool firmware_transfer_ready;
+    bool firmware_dma_done;
+    unsigned firmware_dma_words;
     bool firmware_missing_complete;
     int firmware_eoi_pending;
     uint8_t firmware_irq_line;
@@ -1267,16 +1270,58 @@ esdi_firmware_irq(esdi_t *dev)
 }
 
 static void
+esdi_firmware_dma(esdi_t *dev)
+{
+    esdi_mca_board_t *board = dev->board;
+    uint8_t mode = board->shadow[0x4053];
+    unsigned blocks = (unsigned)board->shadow[0x405f] + 1;
+    if (!dev->firmware_transfer_ready || dev->firmware_dma_done
+        || !(dev->basic_ctrl & CTRL_DMA_ENA) || !(dev->pos_regs[2] & 1)
+        || dev->dma < 0 || (mode != 0xd8 && mode != 0x44) || blocks > 32)
+        return;
+
+    /* Run word transfers through the system DMA channel. The MCU chooses
+       direction and extent with the buffer sequencer registers. */
+    unsigned limit = blocks * 256;
+    for (unsigned burst = 0; burst < 16 && dev->firmware_dma_words < limit; burst++) {
+        unsigned offset = dev->firmware_dma_words * 2;
+        uint8_t *bytes = &board->buffer.bytes[offset];
+        int result;
+        if (mode == 0xd8) {
+            result = dma_channel_write(dev->dma, bytes[0] | ((uint16_t)bytes[1] << 8));
+        } else {
+            result = dma_channel_read(dev->dma);
+            if (result != DMA_NODATA) {
+                bytes[0] = result;
+                bytes[1] = result >> 8;
+            }
+        }
+        if (result == DMA_NODATA)
+            return;
+        dev->firmware_dma_words++;
+    }
+    if (dev->firmware_dma_words == limit) {
+        board->shadow[0x4053] |= 0x20;
+        dev->firmware_dma_done = true;
+        dev->firmware_transfer_ready = false;
+    }
+}
+
+static void
 esdi_firmware_tick(void *priv)
 {
     esdi_t *dev = priv;
     esdi_mca_mailbox_t *box = &dev->board->mailbox;
+    esdi_firmware_dma(dev);
     for (unsigned cycle = 0; cycle < ESDI_MCU_SLICE; cycle++) {
         tick(&dev->board->cpu);
         if (box->interrupt_pending) {
             dev->firmware_booting = 0;
             dev->board->drive_lines_enabled = true;
             dev->firmware_eoi_pending = 1;
+            if ((box->interrupt_status & 15) == 0x0b) {
+                dev->firmware_transfer_ready = true;
+            }
         }
     }
     esdi_firmware_irq(dev);
@@ -1299,6 +1344,9 @@ esdi_firmware_reset(esdi_t *dev)
     }
     dev->firmware_booting = 1;
     dev->firmware_eoi_pending = 0;
+    dev->firmware_transfer_ready = false;
+    dev->firmware_dma_done = false;
+    dev->firmware_dma_words = 0;
     esdi_firmware_irq(dev);
     timer_set_delay_u64(&dev->timer, ESDI_MCU_SLICE * TIMER_USEC);
 }
@@ -1319,6 +1367,7 @@ esdi_read(uint16_t port, void *priv)
                  | (dev->firmware_eoi_pending ? STATUS_IRQ_PENDING : 0)
                  | (box->status_full ? STATUS_STATUS_OUT_FULL : 0)
                  | (box->command_full ? STATUS_CMD_IR_FULL : 0)
+                 | (dev->firmware_transfer_ready ? STATUS_TRANSFER_REQ : 0)
                  | (box->control & STATUS_CMD_IN_PROGRESS);
         if ((port & 7) == 3) {
             box->interrupt_pending = false;
@@ -1375,8 +1424,12 @@ esdi_write(uint16_t port, uint8_t val, void *priv)
                    && !(dev->basic_ctrl & CTRL_RESET)) {
             box->attention = val;
             box->attention_pending = true;
-            if ((val & 15) == 1)
+            if ((val & 15) == 1) {
                 dev->board->drive_selected_status = true;
+                dev->firmware_transfer_ready = false;
+                dev->firmware_dma_done = false;
+                dev->firmware_dma_words = 0;
+            }
             if ((val & 15) == 2) {
                 dev->firmware_eoi_pending = 0;
                 box->interrupt_pending = false;
