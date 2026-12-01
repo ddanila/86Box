@@ -201,6 +201,7 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
                     memset(sector + 4, 0xff, sizeof(sector) - 5);
                 } else {
                     memcpy(sector, "SEC", 3);
+                    sector[5] = 1; /* No unusable sectors on the decoded image. */
                 }
                 for (unsigned byte = 0; byte < sizeof(sector) - 1; byte++)
                     sector[511] -= sector[byte];
