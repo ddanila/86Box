@@ -131,6 +131,21 @@ esdi_mca_reserved_address(const esdi_mca_board_t *board, unsigned unit, uint32_t
         * board->drives[unit].heads * board->drives[unit].sectors;
 }
 
+/* A raw image without adapter metadata gets a factory-empty map. Once
+ * formatting writes a map, return its bytes for the firmware to validate. */
+static inline bool
+esdi_mca_read_secondary_map(esdi_mca_board_t *board, uint8_t sector[512])
+{
+    unsigned unit = board->media_unit;
+    uint32_t address = esdi_mca_reserved_address(board, unit, board->media_address);
+    if (!board->read_sector
+        || !board->read_sector(board->media_opaque, unit, address, sector))
+        return false;
+    return (board->media_address & 15)
+        ? !memcmp(sector, "MORE", 4)
+        : !memcmp(sector, "SEC", 3);
+}
+
 static inline uint8_t
 esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
 {
@@ -196,7 +211,11 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
                 uint32_t sector_address = esdi_mca_reserved_address(board, unit, board->media_address);
                 board->media_error = !board->read_sector
                     || !board->read_sector(board->media_opaque, unit, sector_address, sector);
+            } else if (board->media_defect_map == 0x20
+                       && esdi_mca_read_secondary_map(board, sector)) {
+                /* Preserve the original checksum for the MCU's map validation. */
             } else if (board->media_defect_map) {
+                memset(sector, 0, sizeof(sector));
                 if (board->media_defect_map == 0x30 && !(board->media_address & 15)) {
                     /* Empty factory map header, matching the layout built by the MCU. */
                     memcpy(sector, "DEFECT", 6);
