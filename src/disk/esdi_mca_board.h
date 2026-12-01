@@ -137,8 +137,11 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
             if (board->shadow[0x40e4] == 0x10)
                 sector_address += board->drives[unit].cylinder
                     * board->drives[unit].heads * board->drives[unit].sectors;
-            uint8_t sector[512] = {0};
             board->track_status_reads = 0;
+            /* The firmware emits spare physical slots without a logical address. */
+            if (board->shadow[0x40e4] == 0x7f)
+                return 0x40;
+            uint8_t sector[512] = {0};
             return board->write_sector
                 && board->write_sector(board->media_opaque, unit, sector_address, sector)
                 ? 0x40 : 0x10;
@@ -163,7 +166,7 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
             }
             return board->shadow[0x4078] == 0x1f ? 0x10 : 0x40;
         }
-        if (board->media_header_bytes < 5 || board->shadow[0x4078] == 0x1f)
+        if (board->media_header_bytes != 5 || board->shadow[0x4078] == 0x1f)
             return 0x10;
         if (!board->map_delivered) {
             uint8_t sector[512] = {0};
@@ -222,8 +225,14 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
     if (board->map_read_active && address == 0x407f) {
         if (board->media_writing)
             return board->map_delivered ? 0x80 : 0;
-        if (board->media_header_bytes == 5)
+        if (board->media_header_bytes >= 5) {
+            if (board->media_verify) {
+                /* Verification drains the current record before requesting the next. */
+                board->media_header_bytes = 6;
+                return 0;
+            }
             return 0x80;
+        }
         unsigned index = board->media_header_bytes++;
         return index ? board->shadow[0x40e5 - index] : 0;
     }
@@ -264,15 +273,27 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
             && esdi_mca_drive_selected(board) && board->shadow[0x4078] == 0x16
             && board->shadow[0x4071] == 0xc0 && board->shadow[0x407a] == 0x20
             && board->shadow[0x4053] == 0
-            && (board->shadow[0x40e4] == 0 || board->shadow[0x40e4] == 0x10);
+            && (board->shadow[0x40e4] == 0 || board->shadow[0x40e4] == 0x10
+                || board->shadow[0x40e4] == 0x7f);
         if (board->track_active)
             board->track_status_reads = 1;
+    }
+    if (address == 0x4078 && value == 0x1f && board->map_read_active
+        && board->media_verify && board->map_delivered && !board->media_error
+        && (board->shadow[0x40e5] & 0x80)) {
+        unsigned heads = board->drives[board->media_unit].heads;
+        if (heads)
+            board->shadow[0x407e] = (board->shadow[0x407e] + 1) % heads;
     }
     board->shadow[address] = value;
     if (address == 0x407a)
         board->verify_requested = value == 0x20;
+    /* Reloading the ECC sequencer continues a verify without a new media command. */
+    bool verify_continue = address == 0x4071 && value == 0xd0
+        && board->map_read_active && board->media_verify && board->map_delivered;
     if (board->drive_lines_enabled && !board->missing_complete
-        && address == 0x4079 && value == 0x17 && board->shadow[0x4078] == 0x16
+        && ((address == 0x4079 && value == 0x17) || verify_continue)
+        && board->shadow[0x4078] == 0x16
         && esdi_mca_drive_selected(board)) {
         unsigned unit = esdi_mca_drive_index(cpu->mSFR[REG_P1]);
         uint32_t rba = (uint32_t)board->shadow[0x40e1]
