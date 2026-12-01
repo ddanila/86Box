@@ -50,6 +50,7 @@ typedef struct {
     bool (*read_sector)(void *opaque, unsigned unit, uint32_t address, uint8_t *sector);
     bool (*write_sector)(void *opaque, unsigned unit, uint32_t address, uint8_t *sector);
     unsigned media_header_bytes;
+    unsigned media_map_offset;
 } esdi_mca_board_t;
 
 static inline unsigned
@@ -141,11 +142,15 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
         if (!board->map_delivered) {
             uint8_t sector[512] = {0};
             unsigned offset = board->media_defect_map
-                ? (board->buffer.write_address - 1) & 0x3fff
+                ? board->media_map_offset
                 : (board->read_sectors * 512) & 0x3fff;
             if (board->media_defect_map) {
-                memcpy(sector, "SEC", 3);
-                sector[511] = (uint8_t)-('S' + 'E' + 'C');
+                /* The empty secondary map starts with SEC, followed by MORE blocks. */
+                const char *signature = board->media_address ? "MORE" : "SEC";
+                size_t length = strlen(signature);
+                memcpy(sector, signature, length);
+                for (size_t byte = 0; byte < length; byte++)
+                    sector[511] -= sector[byte];
             } else if (board->read_sectors >= sizeof(board->buffer.bytes) / sizeof(sector)
                 || !board->read_sector
                 || !board->read_sector(board->media_opaque, board->media_unit,
@@ -210,14 +215,22 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
                      | ((uint32_t)board->shadow[0x40e3] << 16);
         uint8_t flags = board->shadow[0x40e4];
         bool defect_map = flags == 0x20 && board->drives[unit].cylinders > 3
-                       && board->drives[unit].cylinder == board->drives[unit].cylinders - 3;
-        bool next_sector = !defect_map && board->map_delivered
+                       && board->drives[unit].cylinder >= board->drives[unit].cylinders - 3
+                       && board->drives[unit].cylinder < board->drives[unit].cylinders;
+        bool next_sector = board->map_delivered
                         && !board->media_error && board->media_address != rba;
         bool writing = board->write_sectors != 0;
         bool data_sector = flags == 0 && (writing
             ? board->write_sector && board->written_sectors < board->write_sectors
             : board->read_sector != NULL);
         if ((!board->map_read_active || next_sector) && (defect_map || data_sector)) {
+            if (defect_map) {
+                /* Consecutive sectors in the ASIC transfer advance the buffer. */
+                board->media_map_offset = next_sector && board->map_read_active
+                    && board->media_defect_map
+                    ? (board->media_map_offset + 512) & 0x3fff
+                    : (board->buffer.write_address - 1) & 0x3fff;
+            }
             board->map_read_active = true;
             board->map_delivered = false;
             board->media_error = false;
