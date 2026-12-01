@@ -51,6 +51,8 @@ typedef struct {
     bool (*write_sector)(void *opaque, unsigned unit, uint32_t address, uint8_t *sector);
     unsigned media_header_bytes;
     unsigned media_map_offset;
+    unsigned track_status_reads;
+    bool track_active;
 } esdi_mca_board_t;
 
 static inline unsigned
@@ -122,6 +124,28 @@ static inline uint8_t
 esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
 {
     esdi_mca_board_t *board = (esdi_mca_board_t *)cpu;
+    if (address == 0x4079 && board->track_active) {
+        if (board->shadow[0x4078] == 0x1f || board->shadow[0x4079] == 0x1f)
+            return 0x10;
+        if (board->track_status_reads == 1) {
+            unsigned unit = esdi_mca_drive_index(cpu->mSFR[REG_P1]);
+            uint32_t sector_address = board->shadow[0x40e1]
+                | ((uint32_t)board->shadow[0x40e2] << 8)
+                | ((uint32_t)board->shadow[0x40e3] << 16);
+            if (board->shadow[0x40e4] == 0x10)
+                sector_address += board->drives[unit].cylinder
+                    * board->drives[unit].heads * board->drives[unit].sectors;
+            uint8_t sector[512] = {0};
+            board->track_status_reads = 0;
+            return board->write_sector
+                && board->write_sector(board->media_opaque, unit, sector_address, sector)
+                ? 0x40 : 0x10;
+        }
+        /* The firmware polls for the previous record to drain before the next one. */
+        if (board->track_status_reads)
+            board->track_status_reads--;
+        return 0x10;
+    }
     if (board->map_read_active && address == 0x4079) {
         if (board->media_writing) {
             if (!board->map_delivered) {
@@ -144,7 +168,13 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
             unsigned offset = board->media_defect_map
                 ? board->media_map_offset
                 : (board->read_sectors * 512) & 0x3fff;
-            if (board->media_defect_map) {
+            if (board->media_defect_map == 0x10) {
+                unsigned unit = board->media_unit;
+                uint32_t sector_address = board->media_address + board->drives[unit].cylinder
+                    * board->drives[unit].heads * board->drives[unit].sectors;
+                board->media_error = !board->read_sector
+                    || !board->read_sector(board->media_opaque, unit, sector_address, sector);
+            } else if (board->media_defect_map) {
                 if (board->media_defect_map == 0x30 && !(board->media_address & 15)) {
                     /* Empty factory map header, matching the layout built by the MCU. */
                     memcpy(sector, "DEFECT", 6);
@@ -175,7 +205,8 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
                                        board->media_address, sector)) {
                 board->media_error = true;
             }
-            if (!board->media_error) {
+            /* Diagnostic verification reads must preserve the defect-list buffer. */
+            if (!board->media_error && board->media_defect_map != 0x10) {
                 for (unsigned byte = 0; byte < sizeof(sector); byte++)
                     board->buffer.bytes[(offset + byte) & 0x3fff] = sector[byte];
                 if (!board->media_defect_map)
@@ -223,6 +254,17 @@ static inline void
 esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
 {
     esdi_mca_board_t *board = (esdi_mca_board_t *)cpu;
+    if (address == 0x40e5 && board->track_active)
+        board->track_status_reads = 2;
+    if (address == 0x4079 && value == 0x17) {
+        board->track_active = board->drive_lines_enabled && !board->missing_complete
+            && esdi_mca_drive_selected(board) && board->shadow[0x4078] == 0x16
+            && board->shadow[0x4071] == 0xc0 && board->shadow[0x407a] == 0x20
+            && board->shadow[0x4053] == 0
+            && (board->shadow[0x40e4] == 0 || board->shadow[0x40e4] == 0x10);
+        if (board->track_active)
+            board->track_status_reads = 1;
+    }
     board->shadow[address] = value;
     if (board->drive_lines_enabled && !board->missing_complete
         && address == 0x4079 && value == 0x17 && board->shadow[0x4078] == 0x16
@@ -236,7 +278,9 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
         unsigned cylinder = board->drives[unit].cylinder;
         /* The firmware numbers the final primary-map continuation cylinder N. */
         bool defect_map = cylinders > 3
-                       && ((flags == 0x20 && cylinder >= cylinders - 3 && cylinder < cylinders)
+                       && ((flags == 0x10 && cylinder == cylinders - 4
+                            && board->shadow[0x4053] == 0x90)
+                        || (flags == 0x20 && cylinder >= cylinders - 3 && cylinder < cylinders)
                         || (flags == 0x30 && cylinder >= cylinders - 2 && cylinder <= cylinders));
         bool next_sector = board->map_delivered
                         && !board->media_error && board->media_address != rba;
@@ -262,8 +306,10 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
             board->media_header_bytes = 0;
         }
     }
-    if (address == 0x4052 && value == 0)
+    if (address == 0x4052 && value == 0) {
         board->map_read_active = false;
+        board->track_active = false;
+    }
     if (board->map_mailbox && address >= 0xc000 && address <= 0xc005)
         esdi_mca_mailbox_write(&board->mailbox, address - 0xc000, value);
     if (board->map_buffer && (address >> 8) == 0x40)
