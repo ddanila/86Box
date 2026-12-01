@@ -160,10 +160,12 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
                     sector[43] = 0xff;
                     sector[44] = 1;
                     memset(sector + 45, 0xff, sizeof(sector) - 46);
+                } else if (board->media_address) {
+                    memcpy(sector, "MORE", 4);
+                    /* An all-ones defect entry terminates the list. */
+                    memset(sector + 4, 0xff, sizeof(sector) - 5);
                 } else {
-                    /* The empty secondary map starts with SEC, followed by MORE blocks. */
-                    memcpy(sector, board->media_address ? "MORE" : "SEC",
-                           board->media_address ? 4 : 3);
+                    memcpy(sector, "SEC", 3);
                 }
                 for (unsigned byte = 0; byte < sizeof(sector) - 1; byte++)
                     sector[511] -= sector[byte];
