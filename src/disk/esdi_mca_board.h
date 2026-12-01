@@ -355,7 +355,7 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
                 /* Consecutive sectors in the ASIC transfer advance the buffer. */
                 if (local_write)
                     board->media_map_offset = (board->buffer.read_address
-                        + (flags == 0x20 ? 512 * (rba & 15) : 0)) & 0x3fff;
+                        + (flags == 0x20 ? 512 * (rba & 15) : 0)) & 0x3e00;
                 else if (next_sector && board->map_read_active && board->media_defect_map)
                     board->media_map_offset = (board->media_map_offset + 512) & 0x3fff;
                 else if (flags == 0x10)
