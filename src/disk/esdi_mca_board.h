@@ -38,7 +38,7 @@ typedef struct {
     bool serial_reply_pending;
     bool map_read_active;
     bool map_delivered;
-    bool media_defect_map;
+    uint8_t media_defect_map;
     unsigned write_sectors;
     unsigned written_sectors;
     bool media_writing;
@@ -145,11 +145,27 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
                 ? board->media_map_offset
                 : (board->read_sectors * 512) & 0x3fff;
             if (board->media_defect_map) {
-                /* The empty secondary map starts with SEC, followed by MORE blocks. */
-                const char *signature = board->media_address ? "MORE" : "SEC";
-                size_t length = strlen(signature);
-                memcpy(sector, signature, length);
-                for (size_t byte = 0; byte < length; byte++)
+                if (board->media_defect_map == 0x30 && !(board->media_address & 15)) {
+                    /* Empty factory map header, matching the layout built by the MCU. */
+                    memcpy(sector, "DEFECT", 6);
+                    sector[6] = 1;
+                    sector[9] = 0xff;
+                    memset(sector + 10, 'B', 16);
+                    memset(sector + 26, 'D', 8);
+                    sector[35] = 0x30;
+                    sector[36] = 2;
+                    sector[39] = 1;
+                    sector[40] = 1;
+                    sector[42] = (board->drives[board->media_unit].sectors + 1) / 2;
+                    sector[43] = 0xff;
+                    sector[44] = 1;
+                    memset(sector + 45, 0xff, sizeof(sector) - 46);
+                } else {
+                    /* The empty secondary map starts with SEC, followed by MORE blocks. */
+                    memcpy(sector, board->media_address ? "MORE" : "SEC",
+                           board->media_address ? 4 : 3);
+                }
+                for (unsigned byte = 0; byte < sizeof(sector) - 1; byte++)
                     sector[511] -= sector[byte];
             } else if (board->read_sectors >= sizeof(board->buffer.bytes) / sizeof(sector)
                 || !board->read_sector
@@ -214,9 +230,12 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
                      | ((uint32_t)board->shadow[0x40e2] << 8)
                      | ((uint32_t)board->shadow[0x40e3] << 16);
         uint8_t flags = board->shadow[0x40e4];
-        bool defect_map = flags == 0x20 && board->drives[unit].cylinders > 3
-                       && board->drives[unit].cylinder >= board->drives[unit].cylinders - 3
-                       && board->drives[unit].cylinder < board->drives[unit].cylinders;
+        unsigned cylinders = board->drives[unit].cylinders;
+        unsigned cylinder = board->drives[unit].cylinder;
+        /* The firmware numbers the final primary-map continuation cylinder N. */
+        bool defect_map = cylinders > 3
+                       && ((flags == 0x20 && cylinder >= cylinders - 3 && cylinder < cylinders)
+                        || (flags == 0x30 && cylinder >= cylinders - 2 && cylinder <= cylinders));
         bool next_sector = board->map_delivered
                         && !board->media_error && board->media_address != rba;
         bool writing = board->write_sectors != 0;
@@ -234,7 +253,7 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
             board->map_read_active = true;
             board->map_delivered = false;
             board->media_error = false;
-            board->media_defect_map = defect_map;
+            board->media_defect_map = defect_map ? flags : 0;
             board->media_writing = !defect_map && writing;
             board->media_unit = unit;
             board->media_address = rba;
