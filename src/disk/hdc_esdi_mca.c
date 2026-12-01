@@ -117,6 +117,9 @@ typedef struct esdi_t {
     esdi_mca_board_t *board;
     uint8_t firmware_rom[16384];
     int firmware_booting;
+    bool firmware_receiving;
+    unsigned firmware_command_words;
+    unsigned firmware_command_length;
     bool firmware_transfer_ready;
     bool firmware_dma_done;
     unsigned firmware_dma_words;
@@ -1231,6 +1234,12 @@ esdi_firmware_p1(struct em8051 *cpu, UNUSED(uint8_t address))
     if (!board->drive_lines_enabled)
         return pins;
 
+    if (board->shadow[0x4052] & 0x40) {
+        uint8_t command = board->shadow[0x4079];
+        return (pins & ~0x13) | (command == 8 ? 2 : command == 0x0a ? 1 : 0)
+             | ((cpu->mSFR[REG_P3] & 0x20) ? 0x10 : 0);
+    }
+
     bool ready = esdi_mca_drive_selected(board);
     unsigned unit = esdi_mca_drive_index(pins);
     return (pins & ~0x13) | (ready ? 0x10 : 0)
@@ -1245,6 +1254,9 @@ esdi_firmware_p3(struct em8051 *cpu, UNUSED(uint8_t address))
     if (!board->drive_lines_enabled)
         return pins;
     pins &= ~0x19;
+    if (board->shadow[0x4052] & 0x40)
+        return pins | ((pins & 2) ? 8 : 0)
+             | ((cpu->mSFR[REG_P1] & 0xc0) == 0xc0 ? 0x11 : 0);
     if ((pins & 0x20) && !board->missing_complete && esdi_mca_drive_selected(board)) {
         pins |= 0x10;
         if (board->serial_reply_pending && board->serial_bit >= 18 && board->serial_bit <= 34)
@@ -1315,6 +1327,10 @@ esdi_firmware_tick(void *priv)
     esdi_firmware_dma(dev);
     for (unsigned cycle = 0; cycle < ESDI_MCU_SLICE; cycle++) {
         tick(&dev->board->cpu);
+        if (dev->firmware_receiving && dev->firmware_command_length
+            && dev->firmware_command_words == dev->firmware_command_length
+            && !box->command_full)
+            dev->firmware_receiving = false;
         if (box->interrupt_pending) {
             dev->firmware_booting = 0;
             dev->board->drive_lines_enabled = true;
@@ -1336,6 +1352,8 @@ esdi_firmware_reset(esdi_t *dev)
     dev->board->cpu.sfrread[REG_P3] = esdi_firmware_p3;
     dev->board->cpu.sfrwrite[REG_P3] = esdi_firmware_p3_write;
     dev->board->missing_complete = dev->firmware_missing_complete;
+    dev->board->pos2 = dev->pos_regs[2];
+    dev->board->pos3 = dev->pos_regs[3];
     for (unsigned index = 0; index < 2; index++) {
         dev->board->drive_present[index] = dev->drives[index].present;
         dev->board->drives[index].cylinders = dev->drives[index].tracks;
@@ -1344,6 +1362,9 @@ esdi_firmware_reset(esdi_t *dev)
     }
     dev->firmware_booting = 1;
     dev->firmware_eoi_pending = 0;
+    dev->firmware_receiving = false;
+    dev->firmware_command_words = 0;
+    dev->firmware_command_length = 0;
     dev->firmware_transfer_ready = false;
     dev->firmware_dma_done = false;
     dev->firmware_dma_words = 0;
@@ -1362,7 +1383,8 @@ esdi_read(uint16_t port, void *priv)
     if (dev->board) {
         esdi_mca_mailbox_t *box = &dev->board->mailbox;
         if ((port & 7) == 2)
-            return (dev->firmware_booting || box->attention_pending ? STATUS_BUSY : 0)
+            return (dev->firmware_booting || dev->firmware_receiving || box->attention_pending
+                  ? STATUS_BUSY : 0)
                  | (box->interrupt_pending ? STATUS_IRQ : 0)
                  | (dev->firmware_eoi_pending ? STATUS_IRQ_PENDING : 0)
                  | (box->status_full ? STATUS_STATUS_OUT_FULL : 0)
@@ -1415,6 +1437,7 @@ esdi_write(uint16_t port, uint8_t val, void *priv)
                 timer_stop(&dev->timer);
                 dev->firmware_booting = 1;
                 dev->firmware_eoi_pending = 0;
+                dev->firmware_receiving = false;
                 box->interrupt_pending = false;
             } else if (old & CTRL_RESET) {
                 esdi_firmware_reset(dev);
@@ -1426,6 +1449,9 @@ esdi_write(uint16_t port, uint8_t val, void *priv)
             box->attention_pending = true;
             if ((val & 15) == 1) {
                 dev->board->drive_selected_status = true;
+                dev->firmware_receiving = true;
+                dev->firmware_command_words = 0;
+                dev->firmware_command_length = 0;
                 dev->firmware_transfer_ready = false;
                 dev->firmware_dma_done = false;
                 dev->firmware_dma_words = 0;
@@ -1632,7 +1658,13 @@ esdi_writew(uint16_t port, uint16_t val, void *priv)
 
     if (dev->board) {
         esdi_mca_mailbox_t *box = &dev->board->mailbox;
-        if ((port & 7) == 0 && !box->command_full && !(dev->basic_ctrl & CTRL_RESET)) {
+        if ((port & 7) == 0 && !box->command_full && !(dev->basic_ctrl & CTRL_RESET)
+            && dev->firmware_receiving
+            && (!dev->firmware_command_length
+                || dev->firmware_command_words < dev->firmware_command_length)) {
+            if (!dev->firmware_command_words)
+                dev->firmware_command_length = (val & CMD_SIZE_4) ? 4 : 2;
+            dev->firmware_command_words++;
             box->command = val;
             box->command_full = true;
         }
@@ -1787,8 +1819,11 @@ esdi_mca_write(const uint16_t port, uint8_t val, void *priv)
         esdi_mca_log("ESDI: I/O=%04X, IRQ=14, DMA=%d, BIOS @%05X\n",
                      dev->base, dev->dma, dev->bios);
     }
-    if (dev->board)
+    if (dev->board) {
+        dev->board->pos2 = dev->pos_regs[2];
+        dev->board->pos3 = dev->pos_regs[3];
         esdi_firmware_irq(dev);
+    }
 }
 
 static uint8_t

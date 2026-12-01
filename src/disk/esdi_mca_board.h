@@ -19,6 +19,8 @@ typedef struct {
     bool map_buffer;
     bool map_ecc;
     bool map_mailbox;
+    uint8_t pos2;
+    uint8_t pos3;
     bool drive_lines_enabled;
     bool drive_present[2];
     bool drive_selected_status;
@@ -129,14 +131,25 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
         unsigned index = board->media_header_bytes++;
         return index ? board->shadow[0x40e5 - index] : 0;
     }
+    if (board->map_mailbox && address == 0xc006)
+        return board->pos2;
+    if (board->map_mailbox && address == 0xc007)
+        return board->pos3;
     if (board->map_mailbox && address >= 0xc000 && address <= 0xc005)
         return esdi_mca_mailbox_read(&board->mailbox, address - 0xc000);
     if (board->map_ecc && (address == 0x4072 || address == 0x4073))
         return esdi_mca_ecc_read(&board->ecc, address - 0x4070);
+    if (board->drive_lines_enabled && (board->shadow[0x4052] & 0x40)) {
+        uint8_t wrap = board->shadow[0x407e];
+        if (address == 0x4052)
+            return (board->shadow[address] & ~0x10) | ((wrap & 0x0c) ? 0x10 : 0);
+        if (address == 0x407a)
+            return (board->shadow[address] & ~3) | (wrap & 3);
+    }
     if (board->drive_selected_status && address == 0x4052) {
-        uint8_t select = cpu->mSFR[REG_P1];
-        bool selected = ((select & 0x40) && board->drive_present[0])
-                     || ((select & 0x80) && board->drive_present[1]);
+        uint8_t select = cpu->mSFR[REG_P1] & 0xc0;
+        bool selected = (select == 0x40 && board->drive_present[0])
+                     || (select == 0x80 && board->drive_present[1]);
         return (board->shadow[address] & ~0x10) | (selected ? 0x10 : 0);
     }
     if (board->map_buffer && address == 0x4070)
