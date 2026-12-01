@@ -43,6 +43,8 @@ typedef struct {
     unsigned written_sectors;
     bool media_writing;
     bool media_verify;
+    bool media_local_write;
+    bool media_local_verify;
     bool verify_requested;
     bool media_error;
     uint32_t media_address;
@@ -122,6 +124,13 @@ esdi_mca_serial_write(esdi_mca_board_t *board, uint8_t value)
     board->serial_reply_pending = true;
 }
 
+static inline uint32_t
+esdi_mca_reserved_address(const esdi_mca_board_t *board, unsigned unit, uint32_t rba)
+{
+    return rba + board->drives[unit].cylinder
+        * board->drives[unit].heads * board->drives[unit].sectors;
+}
+
 static inline uint8_t
 esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
 {
@@ -170,13 +179,22 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
             return 0x10;
         if (!board->map_delivered) {
             uint8_t sector[512] = {0};
+            if (board->media_local_write) {
+                unsigned unit = board->media_unit;
+                uint32_t sector_address = esdi_mca_reserved_address(board, unit, board->media_address);
+                for (unsigned byte = 0; byte < sizeof(sector); byte++)
+                    sector[byte] = board->buffer.bytes[(board->media_map_offset + byte) & 0x3fff];
+                board->media_error = !board->write_sector
+                    || !board->write_sector(board->media_opaque, unit, sector_address, sector);
+                board->map_delivered = true;
+                return board->media_error ? 0x44 : 0x40;
+            }
             unsigned offset = board->media_defect_map
                 ? board->media_map_offset
                 : (board->read_sectors * 512) & 0x3fff;
             if (board->media_defect_map == 0x10) {
                 unsigned unit = board->media_unit;
-                uint32_t sector_address = board->media_address + board->drives[unit].cylinder
-                    * board->drives[unit].heads * board->drives[unit].sectors;
+                uint32_t sector_address = esdi_mca_reserved_address(board, unit, board->media_address);
                 board->media_error = !board->read_sector
                     || !board->read_sector(board->media_opaque, unit, sector_address, sector);
             } else if (board->media_defect_map) {
@@ -211,7 +229,7 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
                 board->media_error = true;
             }
             /* Verification reads must preserve the defect-list buffer. */
-            if (!board->media_error && !board->media_verify && board->media_defect_map != 0x10) {
+            if (!board->media_error && !board->media_verify && !board->media_local_verify) {
                 for (unsigned byte = 0; byte < sizeof(sector); byte++)
                     board->buffer.bytes[(offset + byte) & 0x3fff] = sector[byte];
                 if (!board->media_defect_map)
@@ -303,10 +321,11 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
         unsigned cylinder = board->drives[unit].cylinder;
         /* The firmware numbers the final primary-map continuation cylinder N. */
         bool defect_map = cylinders > 3
-                       && ((flags == 0x10 && cylinder == cylinders - 4
-                            && board->shadow[0x4053] == 0x90)
+                       && ((flags == 0x10 && cylinder == cylinders - 4)
                         || (flags == 0x20 && cylinder >= cylinders - 3 && cylinder < cylinders)
                         || (flags == 0x30 && cylinder >= cylinders - 2 && cylinder <= cylinders));
+        bool local_write = defect_map && flags == 0x10
+                        && board->shadow[0x4053] == 0 && !board->track_active;
         bool next_sector = board->map_delivered
                         && !board->media_error && board->media_address != rba;
         bool writing = board->write_sectors != 0;
@@ -316,16 +335,21 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
         if ((!board->map_read_active || next_sector) && (defect_map || data_sector)) {
             if (defect_map) {
                 /* Consecutive sectors in the ASIC transfer advance the buffer. */
-                board->media_map_offset = next_sector && board->map_read_active
-                    && board->media_defect_map
-                    ? (board->media_map_offset + 512) & 0x3fff
-                    : (board->buffer.write_address - 1) & 0x3fff;
+                if (local_write)
+                    board->media_map_offset = board->buffer.read_address;
+                else
+                    board->media_map_offset = next_sector && board->map_read_active
+                        && board->media_defect_map
+                        ? (board->media_map_offset + 512) & 0x3fff
+                        : (board->buffer.write_address - 1) & 0x3fff;
             }
             board->map_read_active = true;
             board->map_delivered = false;
             board->media_error = false;
             board->media_defect_map = defect_map ? flags : 0;
             board->media_writing = !defect_map && writing;
+            board->media_local_write = local_write;
+            board->media_local_verify = flags == 0x10 && board->verify_requested;
             board->media_verify = !defect_map && !writing && board->verify_requested;
             board->media_unit = unit;
             board->media_address = rba;
