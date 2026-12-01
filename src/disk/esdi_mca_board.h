@@ -204,9 +204,7 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
                 }
                 for (unsigned byte = 0; byte < sizeof(sector) - 1; byte++)
                     sector[511] -= sector[byte];
-            } else if ((!board->media_verify
-                && board->read_sectors >= sizeof(board->buffer.bytes) / sizeof(sector))
-                || !board->read_sector
+            } else if (!board->read_sector
                 || !board->read_sector(board->media_opaque, board->media_unit,
                                        board->media_address, sector)) {
                 board->media_error = true;

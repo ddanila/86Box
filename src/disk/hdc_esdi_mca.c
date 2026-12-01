@@ -1294,18 +1294,27 @@ esdi_firmware_dma(esdi_t *dev)
     unsigned blocks = buffer_command ? (unsigned)board->shadow[0x405f] + 1 : dev->firmware_block_count;
     if (!dev->firmware_transfer_ready || dev->firmware_dma_done
         || !(dev->basic_ctrl & CTRL_DMA_ENA) || !(dev->pos_regs[2] & 1)
-        || dev->dma < 0 || (mode != 0xd8 && mode != 0x44) || blocks > 32
+        || dev->dma < 0 || (mode != 0xd8 && mode != 0x44)
+        || (blocks > 32 && (buffer_command || mode == 0x44))
         || !blocks
         || (!buffer_command && mode == 0x44 && dev->firmware_opcode != CMD_WRITE)
-        || (!buffer_command && mode == 0xd8 && (board->read_sectors < blocks || board->media_error)))
+        || (!buffer_command && mode == 0xd8 && board->media_error))
         return;
 
-    /* For the buffer command 405F is the requested extent. Disk reads
-       stage decoded sectors before the DMA sequencer starts. */
-    unsigned limit = blocks * 256;
+    unsigned total_words = blocks * 256;
+    unsigned buffer_words = sizeof(board->buffer.bytes) / 2;
+    unsigned limit = total_words;
+    if (!buffer_command && mode == 0xd8) {
+        /* The firmware refills the buffer after each DMA acknowledgement. */
+        unsigned next_buffer = (dev->firmware_dma_words / buffer_words + 1) * buffer_words;
+        if (limit > next_buffer)
+            limit = next_buffer;
+        if (board->read_sectors * 256 < limit)
+            return;
+    }
     bool terminal_count = false;
     for (unsigned burst = 0; burst < 16 && dev->firmware_dma_words < limit; burst++) {
-        unsigned offset = dev->firmware_dma_words * 2;
+        unsigned offset = (dev->firmware_dma_words % buffer_words) * 2;
         uint8_t *bytes = &board->buffer.bytes[offset];
         int result;
         if (mode == 0xd8) {
@@ -1325,7 +1334,7 @@ esdi_firmware_dma(esdi_t *dev)
             break;
         }
     }
-    if (terminal_count && dev->firmware_dma_words < limit) {
+    if (terminal_count && dev->firmware_dma_words < total_words) {
         /* Do not release the media engine with a partial sector. */
         dev->firmware_dma_done = true;
         dev->firmware_transfer_ready = false;
@@ -1335,8 +1344,10 @@ esdi_firmware_dma(esdi_t *dev)
         if (!buffer_command && mode == 0x44)
             board->write_sectors = blocks;
         board->shadow[0x4053] |= 0x20;
-        dev->firmware_dma_done = true;
-        dev->firmware_transfer_ready = false;
+        if (dev->firmware_dma_words == total_words) {
+            dev->firmware_dma_done = true;
+            dev->firmware_transfer_ready = false;
+        }
     }
 }
 
