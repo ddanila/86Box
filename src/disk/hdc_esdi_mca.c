@@ -1286,15 +1286,19 @@ esdi_firmware_dma(esdi_t *dev)
 {
     esdi_mca_board_t *board = dev->board;
     uint8_t mode = board->shadow[0x4053];
-    unsigned blocks = (unsigned)board->shadow[0x405f] + 1;
+    bool buffer_command = (board->mailbox.interrupt_status & 0xe0) == 0xe0;
+    unsigned blocks = buffer_command ? (unsigned)board->shadow[0x405f] + 1 : 1;
     if (!dev->firmware_transfer_ready || dev->firmware_dma_done
         || !(dev->basic_ctrl & CTRL_DMA_ENA) || !(dev->pos_regs[2] & 1)
-        || dev->dma < 0 || (mode != 0xd8 && mode != 0x44) || blocks > 32)
+        || dev->dma < 0 || (mode != 0xd8 && mode != 0x44) || blocks > 32
+        || (!buffer_command && (mode != 0xd8 || !board->map_delivered
+                                || board->media_defect_map || board->media_error)))
         return;
 
-    /* Run word transfers through the system DMA channel. The MCU chooses
-       direction and extent with the buffer sequencer registers. */
+    /* For the buffer command 405F is the requested extent. Disk reads
+       currently stage one decoded sector before the DMA sequencer starts. */
     unsigned limit = blocks * 256;
+    bool terminal_count = false;
     for (unsigned burst = 0; burst < 16 && dev->firmware_dma_words < limit; burst++) {
         unsigned offset = dev->firmware_dma_words * 2;
         uint8_t *bytes = &board->buffer.bytes[offset];
@@ -1311,8 +1315,12 @@ esdi_firmware_dma(esdi_t *dev)
         if (result == DMA_NODATA)
             return;
         dev->firmware_dma_words++;
+        if (result & DMA_OVER) {
+            terminal_count = true;
+            break;
+        }
     }
-    if (dev->firmware_dma_words == limit) {
+    if (terminal_count || dev->firmware_dma_words == limit) {
         board->shadow[0x4053] |= 0x20;
         dev->firmware_dma_done = true;
         dev->firmware_transfer_ready = false;
@@ -1344,10 +1352,21 @@ esdi_firmware_tick(void *priv)
     timer_advance_u64(&dev->timer, ESDI_MCU_SLICE * TIMER_USEC);
 }
 
+static bool
+esdi_firmware_read_sector(void *opaque, unsigned unit, uint32_t address, uint8_t *sector)
+{
+    esdi_t *dev = opaque;
+    const drive_t *drive = &dev->drives[unit];
+    return drive->present && address < (uint32_t)drive->sectors
+        && hdd_image_read(drive->hdd_num, address, 1, sector) >= 0;
+}
+
 static void
 esdi_firmware_reset(esdi_t *dev)
 {
     esdi_mca_board_init(dev->board, dev->firmware_rom);
+    dev->board->media_opaque = dev;
+    dev->board->read_sector = esdi_firmware_read_sector;
     dev->board->cpu.sfrread[REG_P1] = esdi_firmware_p1;
     dev->board->cpu.sfrread[REG_P3] = esdi_firmware_p3;
     dev->board->cpu.sfrwrite[REG_P3] = esdi_firmware_p3_write;
