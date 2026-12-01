@@ -5,10 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../src/disk/emu8051/emu8051.h"
-#include "../../src/disk/esdi_mca_ecc.h"
-#include "../../src/disk/esdi_mca_buffer.h"
-#include "../../src/disk/esdi_mca_mailbox.h"
+#include "../../src/disk/esdi_mca_board.h"
 
 static int observed;
 static int expected;
@@ -75,21 +72,18 @@ test_paging(void)
 
 /* Negative control for the ASIC model: ordinary RAM cannot produce the
  * diagnostic readback. Record the bus sequence from a genuine ROM reset. */
-static uint8_t shadow[65536];
+static esdi_mca_board_t board;
 static unsigned diagnostic_writes;
 static int diagnostic_read;
 static int diagnostic_failure;
 static uint8_t control_history[2];
-static esdi_mca_ecc_t ecc;
 static int model_ecc;
 static int model_buffer;
-static esdi_mca_buffer_t sector_buffer;
 
 /* MCU-side mailbox fixture. The host drains the reset word before it
  * presents EOI. Keep the two directions of the attention latch separate. */
 static int test_mailbox;
 static int reset_observed;
-static esdi_mca_mailbox_t mailbox;
 static unsigned command_index;
 static int command_pending;
 static uint8_t response_isr;
@@ -177,7 +171,7 @@ static uint8_t
 mailbox_p3(struct em8051 *cpu, uint8_t address)
 {
     (void)address;
-    uint8_t pins = (cpu->mSFR[REG_P3] & ~4) | (mailbox.attention_pending ? 4 : 0);
+    uint8_t pins = (cpu->mSFR[REG_P3] & ~4) | (board.mailbox.attention_pending ? 4 : 0);
     if (drive_active) {
         pins &= ~0x19;
         if ((pins & 0x20) && test_drive == 1) {
@@ -199,7 +193,7 @@ load_defect_map(void)
 {
     /* Zero-defect fixture, with the SEC signature and additive checksum
      * checked by the firmware. This is a decoded sector, before host DMA. */
-    uint8_t *sector = sector_buffer.bytes + 0x2000;
+    uint8_t *sector = board.buffer.bytes + 0x2000;
     memset(sector, 0, 512);
     memcpy(sector, "SEC", 3);
     sector[511] = (uint8_t)-(uint8_t)('S' + 'E' + 'C');
@@ -209,22 +203,15 @@ load_defect_map(void)
 static void
 shadow_write(struct em8051 *cpu, uint16_t address, uint8_t value)
 {
-    shadow[address] = value;
+    if (test_mailbox && address == 0xc001 && board.mailbox.status_full) {
+        fputs("Firmware overwrote unread mailbox status\n", stderr);
+        exit(EXIT_FAILURE);
+    }
+    esdi_mca_board_write(cpu, address, value);
     if (test_drive == 1 && command_index == 2 && address == 0x4079 && value == 0x17
-        && shadow[0x4078] == 0x16 && sought_cylinder == 580 && !media_active) {
+        && board.shadow[0x4078] == 0x16 && sought_cylinder == 580 && !media_active) {
         media_active = 1;
     }
-    if (test_mailbox && address >= 0xc000 && address <= 0xc005) {
-        if (address == 0xc001 && mailbox.status_full) {
-            fputs("Firmware overwrote unread mailbox status\n", stderr);
-            exit(EXIT_FAILURE);
-        }
-        esdi_mca_mailbox_write(&mailbox, address - 0xc000, value);
-    }
-    if (model_buffer && (address >> 8) == 0x40)
-        esdi_mca_buffer_write(&sector_buffer, address & 0xff, value);
-    if (model_ecc && address >= 0x4071 && address <= 0x4077)
-        esdi_mca_ecc_write(&ecc, address - 0x4070, value);
     if (address >= 0x4074 && address <= 0x4077)
         diagnostic_writes |= 1u << (address - 0x4074);
     if (address == 0x4071) {
@@ -242,34 +229,28 @@ shadow_read(struct em8051 *cpu, uint16_t address)
         if (media_header_bytes == 5) {
             if (!media_delivered)
                 load_defect_map();
-            return shadow[0x4078] == 0x1f ? 0x10 : 0x40;
+            return board.shadow[0x4078] == 0x1f ? 0x10 : 0x40;
         }
         return 0x10;
     }
     if (media_active && address == 0x407f && media_header_bytes < 5) {
         unsigned index = media_header_bytes++;
-        return index ? shadow[0x40e5 - index] : 0;
+        return index ? board.shadow[0x40e5 - index] : 0;
     }
-    if (test_mailbox && address >= 0xc000 && address <= 0xc005) {
-        if (address == 0xc003 && mailbox.attention_pending && mailbox.attention == 1)
-            command_pending = 1;
-        return esdi_mca_mailbox_read(&mailbox, address - 0xc000);
-    }
-    if (model_ecc && (address == 0x4072 || address == 0x4073))
-        return esdi_mca_ecc_read(&ecc, address - 0x4070);
+    if (test_mailbox && address == 0xc003 && board.mailbox.attention_pending
+        && board.mailbox.attention == 1)
+        command_pending = 1;
     /* Expose Selected during the fault query after bootstrap has finished. */
     if (command_pending && address == 0x4052)
-        return (shadow[address] & ~0x10)
+        return (board.shadow[address] & ~0x10)
              | ((cpu->mSFR[REG_P1] & 0x40) ? 0x10 : 0);
-    if (model_buffer && address == 0x4070)
-        return esdi_mca_buffer_read(&sector_buffer);
-    uint8_t value = shadow[address];
-    if (address == 0x4072) {
+    uint8_t value = esdi_mca_board_read(cpu, address);
+    if (!model_ecc && address == 0x4072) {
         printf("PC=%04x R %04x=%02x DPL=%02x\n", cpu->mPC, address,
                value, cpu->mSFR[REG_DPL]);
         diagnostic_read = cpu->mPC == 0x10f8 && value == 0
             && cpu->mSFR[REG_DPL] == 0xab && diagnostic_writes == 0x0f
-            && memcmp(shadow + 0x4074, "\x55\x55\x55\x55", 4) == 0
+            && memcmp(board.shadow + 0x4074, "\x55\x55\x55\x55", 4) == 0
             && control_history[0] == 0xc0 && control_history[1] == 0xc2;
     }
     return value;
@@ -279,7 +260,7 @@ int
 main(int argc, char **argv)
 {
     unsigned char rom[16384];
-    struct em8051 cpu = {0};
+    struct em8051 *cpu = &board.cpu;
     if (argc == 1)
         return test_paging();
     const int trace_asic = argc == 3 && strcmp(argv[2], "--trace-asic") == 0;
@@ -303,94 +284,96 @@ main(int argc, char **argv)
     if (!valid)
         return EXIT_FAILURE;
 
-    cpu.mCodeMem = rom;
-    cpu.mCodeMemMaxIdx = sizeof(rom) - 1;
+    esdi_mca_board_init(&board, rom);
+    board.map_buffer = model_buffer;
+    board.map_ecc = model_ecc;
+    board.map_mailbox = test_mailbox;
     if (trace_asic || model_ecc) {
-        cpu.xread = shadow_read;
-        cpu.xwrite = shadow_write;
-        cpu.sfrread[REG_P3] = test_mailbox ? mailbox_p3 : NULL;
-        cpu.sfrread[REG_P1] = test_drive ? drive_p1 : NULL;
-        cpu.sfrwrite[REG_P3] = test_drive ? drive_p3_write : NULL;
-        reset(&cpu, false);
+        cpu->xread = shadow_read;
+        cpu->xwrite = shadow_write;
+        cpu->sfrread[REG_P3] = test_mailbox ? mailbox_p3 : NULL;
+        cpu->sfrread[REG_P1] = test_drive ? drive_p1 : NULL;
+        cpu->sfrwrite[REG_P3] = test_drive ? drive_p3_write : NULL;
+        reset(cpu, false);
         int eoi_sent = 0;
         int failed_substep = 0;
         int query_sent = 0;
         unsigned status_wait = 0;
         for (unsigned cycle = 0; cycle < 10000000; cycle++) {
-            if (cpu.mPC >= sizeof(rom))
+            if (cpu->mPC >= sizeof(rom))
                 return EXIT_FAILURE;
-            if (model_buffer && !test_mailbox && cpu.mPC == 0x0c74) {
+            if (model_buffer && !test_mailbox && cpu->mPC == 0x0c74) {
                 puts("Firmware passed local board POST");
                 return EXIT_SUCCESS;
             }
-            if (model_buffer && cpu.mPC == 0x0d05) {
-                fprintf(stderr, "Board POST failed: %02x\n", cpu.mSFR[REG_ACC]);
+            if (model_buffer && cpu->mPC == 0x0d05) {
+                fprintf(stderr, "Board POST failed: %02x\n", cpu->mSFR[REG_ACC]);
                 return EXIT_FAILURE;
             }
-            if (model_ecc && !model_buffer && cpu.mPC == 0x0c5c) {
-                printf("ECC POST vectors returned carry=%u\n", cpu.mSFR[REG_PSW] >> 7);
-                return (cpu.mSFR[REG_PSW] & 0x80) ? EXIT_FAILURE : EXIT_SUCCESS;
+            if (model_ecc && !model_buffer && cpu->mPC == 0x0c5c) {
+                printf("ECC POST vectors returned carry=%u\n", cpu->mSFR[REG_PSW] >> 7);
+                return (cpu->mSFR[REG_PSW] & 0x80) ? EXIT_FAILURE : EXIT_SUCCESS;
             }
-            if (diagnostic_read && cpu.mPC == 0x0c5c) {
+            if (diagnostic_read && cpu->mPC == 0x0c5c) {
                 printf("ASIC self-test substep B=%02x carry=%u\n",
-                       cpu.mSFR[REG_B], cpu.mSFR[REG_PSW] >> 7);
-                failed_substep = cpu.mSFR[REG_B] == 1
-                    && (cpu.mSFR[REG_PSW] & 0x80);
+                       cpu->mSFR[REG_B], cpu->mSFR[REG_PSW] >> 7);
+                failed_substep = cpu->mSFR[REG_B] == 1
+                    && (cpu->mSFR[REG_PSW] & 0x80);
             }
-            if (failed_substep && cpu.mPC == 0x0d05) {
+            if (failed_substep && cpu->mPC == 0x0d05) {
                 printf("POST failure A=%02x B=%02x\n",
-                       cpu.mSFR[REG_ACC], cpu.mSFR[REG_B]);
-                diagnostic_failure = cpu.mSFR[REG_ACC] == 6
-                    && cpu.mSFR[REG_B] == 0;
+                       cpu->mSFR[REG_ACC], cpu->mSFR[REG_B]);
+                diagnostic_failure = cpu->mSFR[REG_ACC] == 6
+                    && cpu->mSFR[REG_B] == 0;
                 break;
             }
-            if (test_mailbox && mailbox.interrupt_pending) {
+            if (test_mailbox && board.mailbox.interrupt_pending) {
                 if (!reset_observed) {
                     printf("Reset mailbox ISR=%02x status=%04x\n",
-                           mailbox.interrupt_status, mailbox.status);
-                    if (mailbox.interrupt_status != 0xea || !mailbox.status_full
-                        || mailbox.status != 0x0100)
+                           board.mailbox.interrupt_status, board.mailbox.status);
+                    if (board.mailbox.interrupt_status != 0xea || !board.mailbox.status_full
+                        || board.mailbox.status != 0x0100)
                         return EXIT_FAILURE;
                     reset_observed = 1;
-                    mailbox.status_full = false;
+                    board.mailbox.status_full = false;
                 } else {
-                    response_isr = mailbox.interrupt_status;
+                    response_isr = board.mailbox.interrupt_status;
                 }
-                mailbox.interrupt_pending = false;
+                board.mailbox.interrupt_pending = false;
             }
             if (test_mailbox && reset_observed && !eoi_sent) {
-                mailbox.attention = 0xe2;
-                mailbox.attention_pending = true;
+                board.mailbox.attention = 0xe2;
+                board.mailbox.attention_pending = true;
                 eoi_sent = 1;
             }
-            if (command_pending && command_index < 2 && !mailbox.command_full) {
-                mailbox.command = config_command[command_index++];
-                mailbox.command_full = true;
+            if (command_pending && command_index < 2 && !board.mailbox.command_full) {
+                board.mailbox.command = config_command[command_index++];
+                board.mailbox.command_full = true;
             }
             /* Let a word remain full across several MCU instructions. */
-            if (query_sent && mailbox.status_full && ++status_wait == 32) {
+            if (query_sent && board.mailbox.status_full && ++status_wait == 32) {
                 status_wait = 0;
                 if (response_count >= sizeof(response_words) / sizeof(response_words[0]))
                     return EXIT_FAILURE;
-                response_words[response_count++] = mailbox.status;
-                mailbox.status_full = false;
+                response_words[response_count++] = board.mailbox.status;
+                board.mailbox.status_full = false;
             }
-            if (test_mailbox && !drive_active && eoi_sent && !mailbox.attention_pending && cpu.mPC == 0x0120) {
+            if (test_mailbox && !drive_active && eoi_sent && !board.mailbox.attention_pending && cpu->mPC == 0x0120) {
                 puts("Firmware accepted reset EOI and entered drive initialization");
                 if (!test_drive)
                     return EXIT_SUCCESS;
                 drive_active = 1;
             }
-            if (test_drive && drive_active && !query_sent && cpu.mPC == 0x01d4
-                && cpu.mLowerData[0x4c] == 0x80) {
-                unsigned valid = (shadow[0x803d] >> 4) & 1;
+            if (test_drive && drive_active && !query_sent && cpu->mPC == 0x01d4
+                && cpu->mLowerData[0x4c] == 0x80) {
+                unsigned valid = (board.shadow[0x803d] >> 4) & 1;
                 printf("Drive configuration valid=%u, serial requests=%u\n",
                        valid, config_requests);
                 if (valid != (test_drive == 1)
                     || config_requests != (test_drive == 1 ? 7u : 0u))
                     return EXIT_FAILURE;
-                mailbox.attention = 1;
-                mailbox.attention_pending = true;
+                board.mailbox.attention = 1;
+                board.mailbox.attention_pending = true;
                 query_sent = 1;
             }
             if (query_sent && response_isr && response_count
@@ -415,22 +398,22 @@ main(int argc, char **argv)
                     && memcmp(response_words, pc004_failure, sizeof(pc004_failure)) == 0
                     ? EXIT_SUCCESS : EXIT_FAILURE;
             }
-            if (test_drive == 1 && cpu.mPC == 0x2870)
+            if (test_drive == 1 && cpu->mPC == 0x2870)
                 defect_map_accepted = 1;
-            tick(&cpu);
+            tick(cpu);
         }
         if (test_drive)
             fprintf(stderr, "Drive test timed out: PC=%04x ISR=%02x words=%u\n",
-                    cpu.mPC, response_isr, response_count);
+                    cpu->mPC, response_isr, response_count);
         return diagnostic_failure ? EXIT_SUCCESS : EXIT_FAILURE;
     }
-    cpu.xread = bus_read;
-    cpu.xwrite = bus_write;
-    reset(&cpu, false);
+    cpu->xread = bus_read;
+    cpu->xwrite = bus_write;
+    reset(cpu, false);
     for (unsigned cycle = 0; cycle < 10000 && !observed; cycle++) {
-        if (cpu.mPC >= sizeof(rom))
+        if (cpu->mPC >= sizeof(rom))
             return EXIT_FAILURE;
-        tick(&cpu);
+        tick(cpu);
     }
     return expected ? EXIT_SUCCESS : EXIT_FAILURE;
 }
