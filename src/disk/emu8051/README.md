@@ -11,11 +11,11 @@ uses the Adapter/A POS layout and maps guest I/O to the MCU mailbox. The
 clock currently assumes a 12 MHz oscillator. An attached image supplies
 geometry for serial configuration. For discovery, the media engine
 synthesizes a decoded, empty primary defect map. The firmware buffer
-commands support DMA to and from all 16 KiB of adapter RAM. Read Data
-stages up to 32 decoded sectors. Single-sector Write Data honors image
-write protection. Both operations transfer 512-byte sectors through the
-firmware media registers and DMA. Streaming beyond one adapter buffer,
-multi-sector writes, and media formatting still need implementation.
+commands support DMA to and from all 16 KiB of adapter RAM. Read Data and
+Write Data stage up to 32 decoded sectors and transfer them through the
+firmware media registers and DMA. Write Data honors image write protection.
+Streaming beyond one adapter buffer and media formatting still need
+implementation.
 
 The controller setting `missing_complete=1` makes attached drives
 assert Ready while withholding Command Complete. The original firmware

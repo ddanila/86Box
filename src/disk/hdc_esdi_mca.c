@@ -121,6 +121,7 @@ typedef struct esdi_t {
     unsigned firmware_command_words;
     unsigned firmware_command_length;
     uint16_t firmware_block_count;
+    uint8_t firmware_opcode;
     bool firmware_transfer_ready;
     bool firmware_dma_done;
     unsigned firmware_dma_words;
@@ -1294,7 +1295,8 @@ esdi_firmware_dma(esdi_t *dev)
     if (!dev->firmware_transfer_ready || dev->firmware_dma_done
         || !(dev->basic_ctrl & CTRL_DMA_ENA) || !(dev->pos_regs[2] & 1)
         || dev->dma < 0 || (mode != 0xd8 && mode != 0x44) || blocks > 32
-        || !blocks || (!buffer_command && mode == 0x44 && blocks != 1)
+        || !blocks
+        || (!buffer_command && mode == 0x44 && dev->firmware_opcode != CMD_WRITE)
         || (!buffer_command && mode == 0xd8 && (board->read_sectors < blocks || board->media_error)))
         return;
 
@@ -1331,7 +1333,7 @@ esdi_firmware_dma(esdi_t *dev)
     }
     if (dev->firmware_dma_words == limit) {
         if (!buffer_command && mode == 0x44)
-            board->write_pending = true;
+            board->write_sectors = blocks;
         board->shadow[0x4053] |= 0x20;
         dev->firmware_dma_done = true;
         dev->firmware_transfer_ready = false;
@@ -1492,7 +1494,8 @@ esdi_write(uint16_t port, uint8_t val, void *priv)
             box->attention_pending = true;
             if ((val & 15) == 1) {
                 dev->board->drive_selected_status = true;
-                dev->board->write_pending = false;
+                dev->board->write_sectors = 0;
+                dev->board->written_sectors = 0;
                 dev->board->media_writing = false;
                 dev->board->media_error = false;
                 dev->board->map_delivered = false;
@@ -1712,8 +1715,10 @@ esdi_writew(uint16_t port, uint16_t val, void *priv)
             && dev->firmware_receiving
             && (!dev->firmware_command_length
                 || dev->firmware_command_words < dev->firmware_command_length)) {
-            if (!dev->firmware_command_words)
+            if (!dev->firmware_command_words) {
                 dev->firmware_command_length = (val & CMD_SIZE_4) ? 4 : 2;
+                dev->firmware_opcode = val & CMD_MASK;
+            }
             if (dev->firmware_command_words == 1)
                 dev->firmware_block_count = val;
             dev->firmware_command_words++;

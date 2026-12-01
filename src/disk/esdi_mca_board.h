@@ -39,7 +39,8 @@ typedef struct {
     bool map_read_active;
     bool map_delivered;
     bool media_defect_map;
-    bool write_pending;
+    unsigned write_sectors;
+    unsigned written_sectors;
     bool media_writing;
     bool media_error;
     uint32_t media_address;
@@ -124,13 +125,14 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
         if (board->media_writing) {
             if (!board->map_delivered) {
                 uint8_t sector[512];
-                unsigned offset = board->buffer.read_address;
+                unsigned offset = board->written_sectors * sizeof(sector);
                 for (unsigned byte = 0; byte < sizeof(sector); byte++)
                     sector[byte] = board->buffer.bytes[(offset + byte) & 0x3fff];
                 board->media_error = !board->write_sector(
                     board->media_opaque, board->media_unit, board->media_address, sector);
                 board->map_delivered = true;
-                board->write_pending = false;
+                if (!board->media_error)
+                    board->written_sectors++;
             }
             return board->shadow[0x4078] == 0x1f ? 0x10 : 0x40;
         }
@@ -160,7 +162,9 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
         }
         return board->media_error ? 0x44 : 0x40;
     }
-    if (board->map_read_active && !board->media_writing && address == 0x407f) {
+    if (board->map_read_active && address == 0x407f) {
+        if (board->media_writing)
+            return board->map_delivered ? 0x80 : 0;
         if (board->media_header_bytes == 5)
             return 0x80;
         unsigned index = board->media_header_bytes++;
@@ -207,15 +211,18 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
         uint8_t flags = board->shadow[0x40e4];
         bool defect_map = flags == 0x20 && board->drives[unit].cylinders > 3
                        && board->drives[unit].cylinder == board->drives[unit].cylinders - 3;
-        bool next_read = !defect_map && !board->media_writing
-                      && board->map_delivered && board->media_address != rba;
-        if ((!board->map_read_active || next_read)
-            && (defect_map || (flags == 0 && board->read_sector))) {
+        bool next_sector = !defect_map && board->map_delivered
+                        && !board->media_error && board->media_address != rba;
+        bool writing = board->write_sectors != 0;
+        bool data_sector = flags == 0 && (writing
+            ? board->write_sector && board->written_sectors < board->write_sectors
+            : board->read_sector != NULL);
+        if ((!board->map_read_active || next_sector) && (defect_map || data_sector)) {
             board->map_read_active = true;
             board->map_delivered = false;
             board->media_error = false;
             board->media_defect_map = defect_map;
-            board->media_writing = !defect_map && board->write_pending && board->write_sector;
+            board->media_writing = !defect_map && writing;
             board->media_unit = unit;
             board->media_address = rba;
             board->media_header_bytes = 0;
