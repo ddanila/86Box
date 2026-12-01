@@ -88,7 +88,13 @@ static esdi_mca_buffer_t sector_buffer;
  * presents EOI. Keep the two directions of the attention latch separate. */
 static int test_mailbox;
 static int reset_observed;
-static int host_attention;
+static uint8_t host_attention;
+static unsigned command_index;
+static int command_pending;
+static uint8_t response_isr;
+static uint16_t response_words[16];
+static unsigned response_count;
+static const uint16_t config_command[] = {0x0609, 0};
 
 static int test_drive;
 static int drive_active;
@@ -181,6 +187,12 @@ shadow_write(struct em8051 *cpu, uint16_t address, uint8_t value)
         reset_observed = value == 0xea && shadow[0xc000] == 0
             && shadow[0xc001] == 1;
     }
+    if (test_drive && command_index == 2) {
+        if (address == 0xc003)
+            response_isr = value;
+        if (address == 0xc001 && response_count < 16)
+            response_words[response_count++] = ((uint16_t)value << 8) | shadow[0xc000];
+    }
     if (model_buffer && (address >> 8) == 0x40)
         esdi_mca_buffer_write(&sector_buffer, address & 0xff, value);
     if (model_ecc && address >= 0x4071 && address <= 0x4077)
@@ -199,13 +211,27 @@ static uint8_t
 shadow_read(struct em8051 *cpu, uint16_t address)
 {
     if (test_mailbox && address == 0xc005)
-        return host_attention ? 1 : 0;
+        return (host_attention ? 1 : 0)
+             | ((command_pending && command_index < 2) ? 8 : 0);
     if (test_mailbox && address == 0xc003 && host_attention) {
+        uint8_t attention = host_attention;
         host_attention = 0;
-        return 0xe2;
+        command_pending |= attention == 1;
+        return attention;
+    }
+    if (test_drive && command_pending && command_index < 2
+        && (address == 0xc000 || address == 0xc001)) {
+        uint16_t word = config_command[command_index];
+        if (address == 0xc001)
+            command_index++;
+        return address == 0xc001 ? word >> 8 : word & 0xff;
     }
     if (model_ecc && (address == 0x4072 || address == 0x4073))
         return esdi_mca_ecc_read(&ecc, address - 0x4070);
+    /* Expose Selected during the fault query after bootstrap has finished. */
+    if (command_pending && address == 0x4052)
+        return (shadow[address] & ~0x10)
+             | ((cpu->mSFR[REG_P1] & 0x40) ? 0x10 : 0);
     if (model_buffer && address == 0x4070)
         return esdi_mca_buffer_read(&sector_buffer);
     uint8_t value = shadow[address];
@@ -259,6 +285,7 @@ main(int argc, char **argv)
         reset(&cpu, false);
         int eoi_sent = 0;
         int failed_substep = 0;
+        int query_sent = 0;
         for (unsigned cycle = 0; cycle < 10000000; cycle++) {
             if (cpu.mPC >= sizeof(rom))
                 return EXIT_FAILURE;
@@ -288,7 +315,7 @@ main(int argc, char **argv)
                 break;
             }
             if (test_mailbox && reset_observed && !eoi_sent) {
-                host_attention = 1;
+                host_attention = 0xe2;
                 eoi_sent = 1;
             }
             if (test_mailbox && !drive_active && eoi_sent && !host_attention && cpu.mPC == 0x0120) {
@@ -297,13 +324,30 @@ main(int argc, char **argv)
                     return EXIT_SUCCESS;
                 drive_active = 1;
             }
-            if (test_drive && drive_active && cpu.mPC == 0x01d4
+            if (test_drive && drive_active && !query_sent && cpu.mPC == 0x01d4
                 && cpu.mLowerData[0x4c] == 0x80) {
                 unsigned valid = (shadow[0x803d] >> 4) & 1;
                 printf("Drive configuration valid=%u, serial requests=%u\n",
                        valid, config_requests);
-                return valid == (test_drive == 1)
-                    && config_requests == (test_drive == 1 ? 7u : 0u)
+                if (valid != (test_drive == 1)
+                    || config_requests != (test_drive == 1 ? 7u : 0u))
+                    return EXIT_FAILURE;
+                if (test_drive == 1)
+                    return EXIT_SUCCESS;
+                host_attention = 1;
+                query_sent = 1;
+            }
+            if (query_sent && response_isr && response_count
+                && response_count == (response_words[0] >> 8)) {
+                printf("Get Configuration ISR=%02x", response_isr);
+                for (unsigned index = 0; index < response_count; index++)
+                    printf(" %04x", response_words[index]);
+                puts("");
+                static const uint16_t pc004_failure[] = {
+                    0x0709, 0x0c00, 0x1816, 0x0141, 0, 0, 0xc3c4
+                };
+                return response_isr == 0x0c && response_count == 7
+                    && memcmp(response_words, pc004_failure, sizeof(pc004_failure)) == 0
                     ? EXIT_SUCCESS : EXIT_FAILURE;
             }
             tick(&cpu);
