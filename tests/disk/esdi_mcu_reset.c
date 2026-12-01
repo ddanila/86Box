@@ -1,0 +1,100 @@
+/*
+ * Execute a local IBM 15F6587 image up to the first external bus cycle.
+ * The caller validates the ROM digest before invoking this probe.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include "../../src/disk/emu8051/emu8051.h"
+
+static int observed;
+static int expected;
+
+static void
+bus_write(struct em8051 *cpu, uint16_t address, uint8_t value)
+{
+    printf("PC=%04x MOVX write [%04x]=%02x\n", cpu->mPC, address, value);
+    observed = 1;
+    expected = cpu->mPC == 0x0b6d && address == 0xc006 && value == 0;
+}
+
+static uint8_t
+bus_read(struct em8051 *cpu, uint16_t address)
+{
+    fprintf(stderr, "Unexpected read at PC=%04x address=%04x\n", cpu->mPC, address);
+    observed = 1;
+    return 0;
+}
+
+/* Distinguish external MOVX paging from internal indirect addressing. */
+static int paging_writes;
+
+static void
+check_page(struct em8051 *cpu, uint16_t address, uint8_t value)
+{
+    static const uint16_t addresses[] = {0x4072, 0x8172};
+    if (paging_writes >= 2 || address != addresses[paging_writes] || value != 0xa5)
+        exit(EXIT_FAILURE);
+    paging_writes++;
+    (void)cpu;
+}
+
+static uint8_t
+check_read(struct em8051 *cpu, uint16_t address)
+{
+    (void)cpu;
+    if (address != 0x8172)
+        exit(EXIT_FAILURE);
+    return 0x5a;
+}
+
+static int
+test_paging(void)
+{
+    unsigned char program[32] = {
+        0x75, 0xa0, 0x40,   /* MOV P2,#40h */
+        0x78, 0x72,         /* MOV R0,#72h */
+        0x74, 0xa5, 0xf2,   /* MOV A,#A5h / MOVX @R0,A */
+        0x75, 0xa0, 0x81,   /* MOV P2,#81h */
+        0x79, 0x72, 0xf3,   /* MOV R1,#72h / MOVX @R1,A */
+        0xe2, 0x80, 0xfe,   /* MOVX A,@R0 / SJMP $ */
+    };
+    struct em8051 cpu = {0};
+    cpu.mCodeMem = program;
+    cpu.mCodeMemMaxIdx = sizeof(program) - 1;
+    cpu.xread = check_read;
+    cpu.xwrite = check_page;
+    reset(&cpu, false);
+    for (unsigned cycle = 0; cycle < 40; cycle++)
+        tick(&cpu);
+    return paging_writes == 2 && cpu.mSFR[REG_ACC] == 0x5a ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+int
+main(int argc, char **argv)
+{
+    unsigned char rom[16384];
+    struct em8051 cpu = {0};
+    if (argc == 1)
+        return test_paging();
+    if (argc != 2)
+        return EXIT_FAILURE;
+    FILE *f = fopen(argv[1], "rb");
+    if (!f)
+        return EXIT_FAILURE;
+    int valid = fread(rom, 1, sizeof(rom), f) == sizeof(rom) && fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    if (!valid)
+        return EXIT_FAILURE;
+
+    cpu.mCodeMem = rom;
+    cpu.mCodeMemMaxIdx = sizeof(rom) - 1;
+    cpu.xread = bus_read;
+    cpu.xwrite = bus_write;
+    reset(&cpu, false);
+    for (unsigned cycle = 0; cycle < 10000 && !observed; cycle++) {
+        if (cpu.mPC >= sizeof(rom))
+            return EXIT_FAILURE;
+        tick(&cpu);
+    }
+    return expected ? EXIT_SUCCESS : EXIT_FAILURE;
+}

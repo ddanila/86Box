@@ -13,3 +13,21 @@ if(BUILD_TESTING)
     include(GoogleTest)
     gtest_discover_tests(hdd_image_tests)
 endif()
+
+if(BUILD_TESTING)
+    add_executable(esdi_mcu_reset
+        esdi_mcu_reset.c
+        ../../src/disk/emu8051/core.c
+        ../../src/disk/emu8051/disasm.c
+        ../../src/disk/emu8051/opcodes.c
+    )
+    add_test(NAME EsdiMcu.MovxPage COMMAND esdi_mcu_reset)
+    set(ESDI_REV0004_ROM "" CACHE FILEPATH "Local IBM 15F6587 firmware for the ESDI reset trace")
+    if(ESDI_REV0004_ROM)
+        file(SHA256 "${ESDI_REV0004_ROM}" rom_digest)
+        if(NOT rom_digest STREQUAL "ef9a537b6abd13d3dbc9cb9fe71e31c709a915a29563265b204329e6736ac6ec")
+            message(FATAL_ERROR "ESDI_REV0004_ROM does not match the archived 15F6587 firmware")
+        endif()
+        add_test(NAME EsdiMcu.Revision0004Reset COMMAND esdi_mcu_reset "${ESDI_REV0004_ROM}")
+    endif()
+endif()
