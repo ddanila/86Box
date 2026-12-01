@@ -143,9 +143,8 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
             uint32_t sector_address = board->shadow[0x40e1]
                 | ((uint32_t)board->shadow[0x40e2] << 8)
                 | ((uint32_t)board->shadow[0x40e3] << 16);
-            if (board->shadow[0x40e4] == 0x10)
-                sector_address += board->drives[unit].cylinder
-                    * board->drives[unit].heads * board->drives[unit].sectors;
+            if (board->shadow[0x40e4] == 0x10 || board->shadow[0x40e4] == 0x20)
+                sector_address = esdi_mca_reserved_address(board, unit, sector_address);
             board->track_status_reads = 0;
             /* The firmware emits spare physical slots without a logical address. */
             if (board->shadow[0x40e4] == 0x7f)
@@ -213,7 +212,7 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
                     sector[43] = 0xff;
                     sector[44] = 1;
                     memset(sector + 45, 0xff, sizeof(sector) - 46);
-                } else if (board->media_address) {
+                } else if (board->media_address & 15) {
                     memcpy(sector, "MORE", 4);
                     /* An all-ones defect entry terminates the list. */
                     memset(sector + 4, 0xff, sizeof(sector) - 5);
@@ -291,7 +290,7 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
             && board->shadow[0x4071] == 0xc0 && board->shadow[0x407a] == 0x20
             && board->shadow[0x4053] == 0
             && (board->shadow[0x40e4] == 0 || board->shadow[0x40e4] == 0x10
-                || board->shadow[0x40e4] == 0x7f);
+                || board->shadow[0x40e4] == 0x20 || board->shadow[0x40e4] == 0x7f);
         if (board->track_active)
             board->track_status_reads = 1;
     }
@@ -324,7 +323,7 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
                        && ((flags == 0x10 && cylinder == cylinders - 4)
                         || (flags == 0x20 && cylinder >= cylinders - 3 && cylinder < cylinders)
                         || (flags == 0x30 && cylinder >= cylinders - 2 && cylinder <= cylinders));
-        bool local_write = defect_map && flags == 0x10
+        bool local_write = defect_map && (flags == 0x10 || flags == 0x20)
                         && board->shadow[0x4053] == 0 && !board->track_active;
         bool next_sector = board->map_delivered
                         && !board->media_error && board->media_address != rba;
@@ -336,7 +335,8 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
             if (defect_map) {
                 /* Consecutive sectors in the ASIC transfer advance the buffer. */
                 if (local_write)
-                    board->media_map_offset = board->buffer.read_address;
+                    board->media_map_offset = (board->buffer.read_address
+                        + (flags == 0x20 ? 512 * (rba & 15) : 0)) & 0x3fff;
                 else
                     board->media_map_offset = next_sector && board->map_read_active
                         && board->media_defect_map
@@ -349,7 +349,7 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
             board->media_defect_map = defect_map ? flags : 0;
             board->media_writing = !defect_map && writing;
             board->media_local_write = local_write;
-            board->media_local_verify = flags == 0x10 && board->verify_requested;
+            board->media_local_verify = (flags == 0x10 || flags == 0x20) && board->verify_requested;
             board->media_verify = !defect_map && !writing && board->verify_requested;
             board->media_unit = unit;
             board->media_address = rba;
