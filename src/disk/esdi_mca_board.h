@@ -47,6 +47,7 @@ typedef struct {
     bool diagnostic_ecc_valid[2][256];
     uint32_t media_ecc_syndrome;
     bool media_local_write;
+    bool media_pattern_write;
     bool media_local_verify;
     bool verify_requested;
     bool media_error;
@@ -203,9 +204,13 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
             uint8_t sector[512] = {0};
             if (board->media_local_write) {
                 unsigned unit = board->media_unit;
-                uint32_t sector_address = esdi_mca_reserved_address(board, unit, board->media_address);
+                uint32_t sector_address = board->media_defect_map
+                    ? esdi_mca_reserved_address(board, unit, board->media_address)
+                    : board->media_address;
                 for (unsigned byte = 0; byte < sizeof(sector); byte++)
-                    sector[byte] = board->buffer.bytes[(board->media_map_offset + byte) & 0x3fff];
+                    sector[byte] = board->media_pattern_write
+                        ? board->shadow[0x40ec + (byte & 1)]
+                        : board->buffer.bytes[(board->media_map_offset + byte) & 0x3fff];
                 board->media_error = !board->write_sector
                     || !board->write_sector(board->media_opaque, unit, sector_address, sector);
                 if (!board->media_error && board->media_defect_map == 0x10
@@ -368,8 +373,12 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
                        && ((flags == 0x10 && cylinder == cylinders - 4)
                         || (flags == 0x20 && cylinder >= cylinders - 3 && cylinder < cylinders)
                         || (flags == 0x30 && cylinder >= cylinders - 2 && cylinder <= cylinders));
-        bool local_write = defect_map && (flags == 0x10 || flags == 0x20)
-                        && board->shadow[0x4053] == 0 && !board->track_active;
+        bool local_buffer = board->shadow[0x4053] == 0 && !board->track_active;
+        bool pattern_write = local_buffer && board->verify_requested
+                          && board->shadow[0x4071] == 0xd0
+                          && (flags == 0 || flags == 0x10 || flags == 0x20);
+        bool local_write = pattern_write
+                        || (local_buffer && defect_map && (flags == 0x10 || flags == 0x20));
         bool next_sector = board->map_delivered
                         && !board->media_error
                         && (board->media_address != rba || board->media_local_write != local_write);
@@ -397,8 +406,9 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
             board->media_defect_map = defect_map ? flags : 0;
             board->media_writing = !defect_map && writing;
             board->media_local_write = local_write;
+            board->media_pattern_write = pattern_write;
             board->media_local_verify = (flags == 0x10 || flags == 0x20) && board->verify_requested;
-            board->media_verify = !defect_map && !writing && board->verify_requested;
+            board->media_verify = !defect_map && !writing && !local_write && board->verify_requested;
             board->media_unit = unit;
             board->media_address = rba;
             board->media_header_bytes = 0;
