@@ -120,6 +120,7 @@ typedef struct esdi_t {
     bool firmware_receiving;
     unsigned firmware_command_words;
     unsigned firmware_command_length;
+    uint16_t firmware_block_count;
     bool firmware_transfer_ready;
     bool firmware_dma_done;
     unsigned firmware_dma_words;
@@ -1254,6 +1255,8 @@ esdi_firmware_p3(struct em8051 *cpu, UNUSED(uint8_t address))
     if (!board->drive_lines_enabled)
         return pins;
     pins &= ~0x19;
+    if (board->media_writing && board->media_error)
+        pins |= 8;
     if (board->shadow[0x4052] & 0x40)
         return pins | ((pins & 2) ? 8 : 0)
              | ((cpu->mSFR[REG_P1] & 0xc0) == 0xc0 ? 0x11 : 0);
@@ -1291,7 +1294,8 @@ esdi_firmware_dma(esdi_t *dev)
     if (!dev->firmware_transfer_ready || dev->firmware_dma_done
         || !(dev->basic_ctrl & CTRL_DMA_ENA) || !(dev->pos_regs[2] & 1)
         || dev->dma < 0 || (mode != 0xd8 && mode != 0x44) || blocks > 32
-        || (!buffer_command && (mode != 0xd8 || !board->map_delivered
+        || (!buffer_command && dev->firmware_block_count != 1)
+        || (!buffer_command && mode == 0xd8 && (!board->map_delivered
                                 || board->media_defect_map || board->media_error)))
         return;
 
@@ -1320,7 +1324,15 @@ esdi_firmware_dma(esdi_t *dev)
             break;
         }
     }
-    if (terminal_count || dev->firmware_dma_words == limit) {
+    if (terminal_count && dev->firmware_dma_words < limit) {
+        /* Do not release the media engine with a partial sector. */
+        dev->firmware_dma_done = true;
+        dev->firmware_transfer_ready = false;
+        return;
+    }
+    if (dev->firmware_dma_words == limit) {
+        if (!buffer_command && mode == 0x44)
+            board->write_pending = true;
         board->shadow[0x4053] |= 0x20;
         dev->firmware_dma_done = true;
         dev->firmware_transfer_ready = false;
@@ -1358,7 +1370,18 @@ esdi_firmware_read_sector(void *opaque, unsigned unit, uint32_t address, uint8_t
     esdi_t *dev = opaque;
     const drive_t *drive = &dev->drives[unit];
     return drive->present && address < (uint32_t)drive->sectors
+        && hdd_image_get_sector_size(drive->hdd_num) == 512
         && hdd_image_read(drive->hdd_num, address, 1, sector) >= 0;
+}
+
+static bool
+esdi_firmware_write_sector(void *opaque, unsigned unit, uint32_t address, uint8_t *sector)
+{
+    esdi_t *dev = opaque;
+    const drive_t *drive = &dev->drives[unit];
+    return drive->present && address < (uint32_t)drive->sectors
+        && hdd_image_get_sector_size(drive->hdd_num) == 512
+        && hdd_image_write(drive->hdd_num, address, 1, sector) >= 0;
 }
 
 static void
@@ -1367,6 +1390,7 @@ esdi_firmware_reset(esdi_t *dev)
     esdi_mca_board_init(dev->board, dev->firmware_rom);
     dev->board->media_opaque = dev;
     dev->board->read_sector = esdi_firmware_read_sector;
+    dev->board->write_sector = esdi_firmware_write_sector;
     dev->board->cpu.sfrread[REG_P1] = esdi_firmware_p1;
     dev->board->cpu.sfrread[REG_P3] = esdi_firmware_p3;
     dev->board->cpu.sfrwrite[REG_P3] = esdi_firmware_p3_write;
@@ -1384,6 +1408,7 @@ esdi_firmware_reset(esdi_t *dev)
     dev->firmware_receiving = false;
     dev->firmware_command_words = 0;
     dev->firmware_command_length = 0;
+    dev->firmware_block_count = 0;
     dev->firmware_transfer_ready = false;
     dev->firmware_dma_done = false;
     dev->firmware_dma_words = 0;
@@ -1468,9 +1493,15 @@ esdi_write(uint16_t port, uint8_t val, void *priv)
             box->attention_pending = true;
             if ((val & 15) == 1) {
                 dev->board->drive_selected_status = true;
+                dev->board->write_pending = false;
+                dev->board->media_writing = false;
+                dev->board->media_error = false;
+                dev->board->map_delivered = false;
+                dev->board->map_read_active = false;
                 dev->firmware_receiving = true;
                 dev->firmware_command_words = 0;
                 dev->firmware_command_length = 0;
+                dev->firmware_block_count = 0;
                 dev->firmware_transfer_ready = false;
                 dev->firmware_dma_done = false;
                 dev->firmware_dma_words = 0;
@@ -1683,6 +1714,8 @@ esdi_writew(uint16_t port, uint16_t val, void *priv)
                 || dev->firmware_command_words < dev->firmware_command_length)) {
             if (!dev->firmware_command_words)
                 dev->firmware_command_length = (val & CMD_SIZE_4) ? 4 : 2;
+            if (dev->firmware_command_words == 1)
+                dev->firmware_block_count = val;
             dev->firmware_command_words++;
             box->command = val;
             box->command_full = true;

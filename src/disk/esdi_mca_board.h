@@ -39,11 +39,14 @@ typedef struct {
     bool map_read_active;
     bool map_delivered;
     bool media_defect_map;
+    bool write_pending;
+    bool media_writing;
     bool media_error;
     uint32_t media_address;
     unsigned media_unit;
     void *media_opaque;
     bool (*read_sector)(void *opaque, unsigned unit, uint32_t address, uint8_t *sector);
+    bool (*write_sector)(void *opaque, unsigned unit, uint32_t address, uint8_t *sector);
     unsigned media_header_bytes;
 } esdi_mca_board_t;
 
@@ -117,6 +120,19 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
 {
     esdi_mca_board_t *board = (esdi_mca_board_t *)cpu;
     if (board->map_read_active && address == 0x4079) {
+        if (board->media_writing) {
+            if (!board->map_delivered) {
+                uint8_t sector[512];
+                unsigned offset = board->buffer.read_address;
+                for (unsigned byte = 0; byte < sizeof(sector); byte++)
+                    sector[byte] = board->buffer.bytes[(offset + byte) & 0x3fff];
+                board->media_error = !board->write_sector(
+                    board->media_opaque, board->media_unit, board->media_address, sector);
+                board->map_delivered = true;
+                board->write_pending = false;
+            }
+            return board->shadow[0x4078] == 0x1f ? 0x10 : 0x40;
+        }
         if (board->media_header_bytes < 5 || board->shadow[0x4078] == 0x1f)
             return 0x10;
         if (!board->map_delivered) {
@@ -187,6 +203,7 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
             board->map_delivered = false;
             board->media_error = false;
             board->media_defect_map = defect_map;
+            board->media_writing = !defect_map && board->write_pending && board->write_sector;
             board->media_unit = unit;
             board->media_address = rba;
             board->media_header_bytes = 0;
