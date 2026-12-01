@@ -188,10 +188,31 @@ mailbox_p3(struct em8051 *cpu, uint8_t address)
     return pins;
 }
 
+static unsigned media_header_bytes;
+static int media_active;
+static int media_delivered;
+static int defect_map_accepted;
+
+static void
+load_defect_map(void)
+{
+    /* Zero-defect fixture, with the SEC signature and additive checksum
+     * checked by the firmware. This is a decoded sector, before host DMA. */
+    uint8_t *sector = sector_buffer.bytes + 0x2000;
+    memset(sector, 0, 512);
+    memcpy(sector, "SEC", 3);
+    sector[511] = (uint8_t)-(uint8_t)('S' + 'E' + 'C');
+    media_delivered = 1;
+}
+
 static void
 shadow_write(struct em8051 *cpu, uint16_t address, uint8_t value)
 {
     shadow[address] = value;
+    if (test_drive == 1 && command_index == 2 && address == 0x4079 && value == 0x17
+        && shadow[0x4078] == 0x16 && sought_cylinder == 580 && !media_active) {
+        media_active = 1;
+    }
     if (test_mailbox && address == 0xc003 && !reset_observed) {
         printf("Reset mailbox ISR=%02x status=%02x%02x\n",
                value, shadow[0xc001], shadow[0xc000]);
@@ -221,6 +242,18 @@ shadow_write(struct em8051 *cpu, uint16_t address, uint8_t value)
 static uint8_t
 shadow_read(struct em8051 *cpu, uint16_t address)
 {
+    if (media_active && address == 0x4079) {
+        if (media_header_bytes == 5) {
+            if (!media_delivered)
+                load_defect_map();
+            return shadow[0x4078] == 0x1f ? 0x10 : 0x40;
+        }
+        return 0x10;
+    }
+    if (media_active && address == 0x407f && media_header_bytes < 5) {
+        unsigned index = media_header_bytes++;
+        return index ? shadow[0x40e5 - index] : 0;
+    }
     if (test_mailbox && address == 0xc005)
         return (host_attention ? 1 : 0)
              | ((command_pending && command_index < 2) ? 8 : 0);
@@ -346,29 +379,21 @@ main(int argc, char **argv)
                 host_attention = 1;
                 query_sent = 1;
             }
-            /* Follow the defect-map read through media setup to its first
-             * status poll. Shadow RAM still supplies the register readback. */
-            if (query_sent && test_drive == 1 && cpu.mPC == 0x1366) {
-                printf("Defect-map seek cylinder %u; media request %02x/%02x; "
-                       "buffer offset %04x\n", sought_cylinder, shadow[0x4078],
-                       shadow[0x4079], sector_buffer.write_address);
-                printf("Media address registers: %02x %02x %02x %02x\n",
-                       shadow[0x40e1], shadow[0x40e2], shadow[0x40e3], shadow[0x40e4]);
-                return seek_requests == 1 && sought_cylinder == 580
-                    && command_index == 2 && !response_count
-                    && shadow[0x4078] == 0x16 && shadow[0x4079] == 0x17
-                    && sector_buffer.write_address == 0x2001
-                    && memcmp(shadow + 0x40e1, "\x00\x00\x00\x20", 4) == 0
-                    ? EXIT_SUCCESS : EXIT_FAILURE;
-            }
             if (query_sent && response_isr && response_count
                 && response_count == (response_words[0] >> 8)) {
                 printf("Get Configuration ISR=%02x", response_isr);
                 for (unsigned index = 0; index < response_count; index++)
                     printf(" %04x", response_words[index]);
                 puts("");
-                if (test_drive == 1)
-                    return EXIT_FAILURE;
+                if (test_drive == 1) {
+                    static const uint16_t geometry[] = {
+                        0x0609, 0x0004, 0x2800, 0x0002, 0x0247, 0x2307
+                    };
+                    return response_isr == 1 && response_count == 6
+                        && memcmp(response_words, geometry, sizeof(geometry)) == 0
+                        && media_delivered && defect_map_accepted && seek_requests == 1
+                        ? EXIT_SUCCESS : EXIT_FAILURE;
+                }
                 static const uint16_t pc004_failure[] = {
                     0x0709, 0x0c00, 0x1816, 0x0141, 0, 0, 0xc3c4
                 };
@@ -376,6 +401,8 @@ main(int argc, char **argv)
                     && memcmp(response_words, pc004_failure, sizeof(pc004_failure)) == 0
                     ? EXIT_SUCCESS : EXIT_FAILURE;
             }
+            if (test_drive == 1 && cpu.mPC == 0x2870)
+                defect_map_accepted = 1;
             tick(&cpu);
         }
         if (test_drive)
