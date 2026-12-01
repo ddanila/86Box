@@ -42,6 +42,8 @@ typedef struct {
     unsigned write_sectors;
     unsigned written_sectors;
     bool media_writing;
+    bool media_verify;
+    bool verify_requested;
     bool media_error;
     uint32_t media_address;
     unsigned media_unit;
@@ -199,14 +201,15 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
                 }
                 for (unsigned byte = 0; byte < sizeof(sector) - 1; byte++)
                     sector[511] -= sector[byte];
-            } else if (board->read_sectors >= sizeof(board->buffer.bytes) / sizeof(sector)
+            } else if ((!board->media_verify
+                && board->read_sectors >= sizeof(board->buffer.bytes) / sizeof(sector))
                 || !board->read_sector
                 || !board->read_sector(board->media_opaque, board->media_unit,
                                        board->media_address, sector)) {
                 board->media_error = true;
             }
-            /* Diagnostic verification reads must preserve the defect-list buffer. */
-            if (!board->media_error && board->media_defect_map != 0x10) {
+            /* Verification reads must preserve the defect-list buffer. */
+            if (!board->media_error && !board->media_verify && board->media_defect_map != 0x10) {
                 for (unsigned byte = 0; byte < sizeof(sector); byte++)
                     board->buffer.bytes[(offset + byte) & 0x3fff] = sector[byte];
                 if (!board->media_defect_map)
@@ -266,6 +269,8 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
             board->track_status_reads = 1;
     }
     board->shadow[address] = value;
+    if (address == 0x407a)
+        board->verify_requested = value == 0x20;
     if (board->drive_lines_enabled && !board->missing_complete
         && address == 0x4079 && value == 0x17 && board->shadow[0x4078] == 0x16
         && esdi_mca_drive_selected(board)) {
@@ -301,6 +306,7 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
             board->media_error = false;
             board->media_defect_map = defect_map ? flags : 0;
             board->media_writing = !defect_map && writing;
+            board->media_verify = !defect_map && !writing && board->verify_requested;
             board->media_unit = unit;
             board->media_address = rba;
             board->media_header_bytes = 0;
@@ -309,6 +315,7 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
     if (address == 0x4052 && value == 0) {
         board->map_read_active = false;
         board->track_active = false;
+        board->verify_requested = false;
     }
     if (board->map_mailbox && address >= 0xc000 && address <= 0xc005)
         esdi_mca_mailbox_write(&board->mailbox, address - 0xc000, value);
