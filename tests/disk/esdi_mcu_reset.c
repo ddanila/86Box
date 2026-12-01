@@ -90,11 +90,85 @@ static int test_mailbox;
 static int reset_observed;
 static int host_attention;
 
+static int test_drive;
+static int drive_active;
+static unsigned serial_bit;
+static unsigned config_requests;
+static uint32_t serial_command;
+static uint32_t serial_reply;
+static uint8_t p3_latch;
+
+static uint8_t
+drive_p1(struct em8051 *cpu, uint8_t address)
+{
+    (void)address;
+    if (!drive_active)
+        return cpu->mSFR[REG_P1];
+    /* Drive zero Selected/Ready. Drive one is absent. */
+    return (cpu->mSFR[REG_P1] & ~0x13)
+        | ((cpu->mSFR[REG_P1] & 0x40) ? (test_drive == 1 ? 0x11 : 0x10) : 0);
+}
+
+static void
+drive_p3_write(struct em8051 *cpu, uint8_t address)
+{
+    (void)address;
+    uint8_t value = cpu->mSFR[REG_P3];
+    int rising_request = !(p3_latch & 0x20) && (value & 0x20);
+    p3_latch = value;
+    if (!drive_active || test_drive != 1)
+        return;
+    if (!(value & 0x20) && serial_bit == 34) {
+        serial_bit = 0;
+        serial_command = 0;
+    }
+    if (!rising_request || !(cpu->mSFR[REG_P1] & 0x40))
+        return;
+    if (serial_bit < 17) {
+        serial_command = (serial_command << 1) | ((value >> 1) & 1);
+        if (++serial_bit == 17) {
+            /* Synthetic 0667 geometry and capability fixture. */
+            static const uint16_t commands[] = {0x3100, 0x3300, 0x3600, 0x3000,
+                                                 0x3700, 0x3800, 0x3500};
+            static const uint16_t replies[] = {583, 7, 35, 0, 0, 0, 600};
+            unsigned index = config_requests;
+            unsigned parity = 1;
+            if (index >= sizeof(commands) / sizeof(commands[0])
+                || (serial_command >> 1) != commands[index]) {
+                fprintf(stderr, "Unexpected drive command %04x\n",
+                        (unsigned)(serial_command >> 1));
+                exit(EXIT_FAILURE);
+            }
+            for (unsigned bits = serial_command; bits; bits >>= 1)
+                parity ^= bits & 1;
+            if (parity)
+                exit(EXIT_FAILURE);
+            parity = 1;
+            for (unsigned bits = replies[index]; bits; bits >>= 1)
+                parity ^= bits & 1;
+            serial_reply = ((uint32_t)replies[index] << 1) | parity;
+            config_requests++;
+            printf("ESDI %04x -> %04x\n", commands[index], replies[index]);
+        }
+    } else {
+        serial_bit++;
+    }
+}
+
 static uint8_t
 mailbox_p3(struct em8051 *cpu, uint8_t address)
 {
     (void)address;
-    return (cpu->mSFR[REG_P3] & ~4) | (host_attention ? 4 : 0);
+    uint8_t pins = (cpu->mSFR[REG_P3] & ~4) | (host_attention ? 4 : 0);
+    if (drive_active) {
+        pins &= ~0x19;
+        if ((pins & 0x20) && test_drive == 1) {
+            pins |= 0x10;
+            if (serial_bit >= 18 && serial_bit <= 34)
+                pins |= (serial_reply >> (34 - serial_bit)) & 1;
+        }
+    }
+    return pins;
 }
 
 static void
@@ -157,6 +231,11 @@ main(int argc, char **argv)
     model_ecc = argc == 3 && strcmp(argv[2], "--test-ecc") == 0;
     model_buffer = argc == 3 && strcmp(argv[2], "--test-board-post") == 0;
     test_mailbox = argc == 3 && strcmp(argv[2], "--test-reset-mailbox") == 0;
+    if (argc == 3 && strcmp(argv[2], "--test-drive-config") == 0)
+        test_drive = 1;
+    if (argc == 3 && strcmp(argv[2], "--test-drive-no-complete") == 0)
+        test_drive = 2;
+    test_mailbox |= test_drive != 0;
     model_buffer |= test_mailbox;
     model_ecc |= model_buffer;
     if (argc != 2 && !trace_asic && !model_ecc)
@@ -175,6 +254,8 @@ main(int argc, char **argv)
         cpu.xread = shadow_read;
         cpu.xwrite = shadow_write;
         cpu.sfrread[REG_P3] = test_mailbox ? mailbox_p3 : NULL;
+        cpu.sfrread[REG_P1] = test_drive ? drive_p1 : NULL;
+        cpu.sfrwrite[REG_P3] = test_drive ? drive_p3_write : NULL;
         reset(&cpu, false);
         int eoi_sent = 0;
         int failed_substep = 0;
@@ -210,9 +291,20 @@ main(int argc, char **argv)
                 host_attention = 1;
                 eoi_sent = 1;
             }
-            if (test_mailbox && eoi_sent && !host_attention && cpu.mPC == 0x0120) {
+            if (test_mailbox && !drive_active && eoi_sent && !host_attention && cpu.mPC == 0x0120) {
                 puts("Firmware accepted reset EOI and entered drive initialization");
-                return EXIT_SUCCESS;
+                if (!test_drive)
+                    return EXIT_SUCCESS;
+                drive_active = 1;
+            }
+            if (test_drive && drive_active && cpu.mPC == 0x01d4
+                && cpu.mLowerData[0x4c] == 0x80) {
+                unsigned valid = (shadow[0x803d] >> 4) & 1;
+                printf("Drive configuration valid=%u, serial requests=%u\n",
+                       valid, config_requests);
+                return valid == (test_drive == 1)
+                    && config_requests == (test_drive == 1 ? 7u : 0u)
+                    ? EXIT_SUCCESS : EXIT_FAILURE;
             }
             tick(&cpu);
         }
