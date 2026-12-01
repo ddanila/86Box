@@ -19,6 +19,9 @@ typedef struct {
     bool map_buffer;
     bool map_ecc;
     bool map_mailbox;
+    bool drive_lines_enabled;
+    bool drive_present[2];
+    bool drive_selected_status;
 } esdi_mca_board_t;
 
 static inline uint8_t
@@ -29,6 +32,12 @@ esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
         return esdi_mca_mailbox_read(&board->mailbox, address - 0xc000);
     if (board->map_ecc && (address == 0x4072 || address == 0x4073))
         return esdi_mca_ecc_read(&board->ecc, address - 0x4070);
+    if (board->drive_selected_status && address == 0x4052) {
+        uint8_t select = cpu->mSFR[REG_P1];
+        bool selected = ((select & 0x40) && board->drive_present[0])
+                     || ((select & 0x80) && board->drive_present[1]);
+        return (board->shadow[address] & ~0x10) | (selected ? 0x10 : 0);
+    }
     if (board->map_buffer && address == 0x4070)
         return esdi_mca_buffer_read(&board->buffer);
     return board->shadow[address];

@@ -1220,10 +1220,26 @@ esdi_callback(void *priv)
 }
 
 static uint8_t
+esdi_firmware_p1(struct em8051 *cpu, UNUSED(uint8_t address))
+{
+    esdi_mca_board_t *board = (esdi_mca_board_t *)cpu;
+    uint8_t pins = cpu->mSFR[REG_P1];
+    if (!board->drive_lines_enabled)
+        return pins;
+
+    /* Initial fault model: selected drives assert Ready but withhold
+       Command Complete. Uninstalled drives assert neither input. */
+    bool ready = ((pins & 0x40) && board->drive_present[0])
+              || ((pins & 0x80) && board->drive_present[1]);
+    return (pins & ~0x13) | (ready ? 0x10 : 0);
+}
+
+static uint8_t
 esdi_firmware_p3(struct em8051 *cpu, UNUSED(uint8_t address))
 {
     esdi_mca_board_t *board = (esdi_mca_board_t *)cpu;
-    return (cpu->mSFR[REG_P3] & ~4) | (board->mailbox.attention_pending ? 4 : 0);
+    uint8_t pins = (cpu->mSFR[REG_P3] & ~4) | (board->mailbox.attention_pending ? 4 : 0);
+    return board->drive_lines_enabled ? pins & ~0x19 : pins;
 }
 
 static void
@@ -1245,6 +1261,7 @@ esdi_firmware_tick(void *priv)
         tick(&dev->board->cpu);
         if (box->interrupt_pending) {
             dev->firmware_booting = 0;
+            dev->board->drive_lines_enabled = true;
             dev->firmware_eoi_pending = 1;
         }
     }
@@ -1256,7 +1273,10 @@ static void
 esdi_firmware_reset(esdi_t *dev)
 {
     esdi_mca_board_init(dev->board, dev->firmware_rom);
+    dev->board->cpu.sfrread[REG_P1] = esdi_firmware_p1;
     dev->board->cpu.sfrread[REG_P3] = esdi_firmware_p3;
+    for (unsigned index = 0; index < 2; index++)
+        dev->board->drive_present[index] = dev->drives[index].present;
     dev->firmware_booting = 1;
     dev->firmware_eoi_pending = 0;
     esdi_firmware_irq(dev);
@@ -1335,6 +1355,8 @@ esdi_write(uint16_t port, uint8_t val, void *priv)
                    && !(dev->basic_ctrl & CTRL_RESET)) {
             box->attention = val;
             box->attention_pending = true;
+            if ((val & 15) == 1)
+                dev->board->drive_selected_status = true;
             if ((val & 15) == 2) {
                 dev->firmware_eoi_pending = 0;
                 box->interrupt_pending = false;

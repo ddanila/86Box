@@ -11,3 +11,9 @@ uses the Adapter/A POS layout and maps guest I/O to the MCU mailbox. The
 clock currently assumes a 12 MHz oscillator. Drive wiring, sector transfers
 and DMA still need implementation in this device. The standalone ROM
 regressions exercise separate synthetic drive and media fixtures.
+
+An attached ESDI image currently selects the initialization fault model:
+the drive reports Ready but withholds Command Complete. After boot, guest
+Get Configuration returns the PC004 failure block through the firmware
+mailbox. The healthy serial exchange and decoded defect-map path are
+verified separately in the standalone regression.
