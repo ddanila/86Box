@@ -22,12 +22,113 @@ typedef struct {
     bool drive_lines_enabled;
     bool drive_present[2];
     bool drive_selected_status;
+    bool missing_complete;
+    struct {
+        unsigned cylinders;
+        unsigned heads;
+        unsigned sectors;
+        unsigned cylinder;
+    } drives[2];
+    uint32_t serial_command;
+    uint32_t serial_reply;
+    unsigned serial_bit;
+    uint8_t p3_latch;
+    bool serial_reply_pending;
+    bool map_read_active;
+    bool map_delivered;
+    unsigned media_header_bytes;
 } esdi_mca_board_t;
+
+static inline unsigned
+esdi_mca_drive_index(uint8_t port1)
+{
+    return (port1 & 0x80) ? 1 : 0;
+}
+
+static inline bool
+esdi_mca_drive_selected(const esdi_mca_board_t *board)
+{
+    uint8_t port1 = board->cpu.mSFR[REG_P1];
+    return (port1 & 0xc0) && board->drive_present[esdi_mca_drive_index(port1)];
+}
+
+static inline unsigned
+esdi_mca_odd_parity(uint32_t value)
+{
+    unsigned parity = 1;
+    for (; value; value >>= 1)
+        parity ^= value & 1;
+    return parity;
+}
+
+static inline void
+esdi_mca_serial_write(esdi_mca_board_t *board, uint8_t value)
+{
+    bool rising = !(board->p3_latch & 0x20) && (value & 0x20);
+    board->p3_latch = value;
+    if (!board->drive_lines_enabled || board->missing_complete)
+        return;
+
+    if (!(value & 0x20) && (board->serial_bit == 34
+        || (board->serial_bit == 17 && !board->serial_reply_pending))) {
+        board->serial_bit = 0;
+        board->serial_command = 0;
+        board->serial_reply_pending = false;
+    }
+    if (!rising || !esdi_mca_drive_selected(board))
+        return;
+    if (board->serial_bit >= 17) {
+        board->serial_bit++;
+        return;
+    }
+    board->serial_command = (board->serial_command << 1) | ((value >> 1) & 1);
+    if (++board->serial_bit != 17 || esdi_mca_odd_parity(board->serial_command))
+        return;
+
+    unsigned unit = esdi_mca_drive_index(board->cpu.mSFR[REG_P1]);
+    uint16_t command = board->serial_command >> 1;
+    uint16_t reply;
+    board->serial_reply_pending = false;
+    switch (command >> 8) {
+        case 0x30: case 0x37: case 0x38: reply = 0; break;
+        case 0x31: reply = board->drives[unit].cylinders; break;
+        case 0x33: reply = board->drives[unit].heads; break;
+        case 0x35: reply = 600; break; /* 0667 fixture track format */
+        case 0x36: reply = board->drives[unit].sectors; break;
+        default:
+            if (!(command & 0xf000))
+                board->drives[unit].cylinder = command;
+            return;
+    }
+    board->serial_reply = ((uint32_t)reply << 1) | esdi_mca_odd_parity(reply);
+    board->serial_reply_pending = true;
+}
 
 static inline uint8_t
 esdi_mca_board_read(struct em8051 *cpu, uint16_t address)
 {
     esdi_mca_board_t *board = (esdi_mca_board_t *)cpu;
+    if (board->map_read_active && address == 0x4079) {
+        if (board->media_header_bytes < 5 || board->shadow[0x4078] == 0x1f)
+            return 0x10;
+        if (!board->map_delivered) {
+            /* The image has no factory metadata. Supply a decoded, empty
+             * primary defect map at the buffer location for this request. */
+            unsigned offset = (board->buffer.write_address - 1) & 0x3fff;
+            for (unsigned byte = 0; byte < 512; byte++)
+                board->buffer.bytes[(offset + byte) & 0x3fff] = 0;
+            board->buffer.bytes[offset] = 'S';
+            board->buffer.bytes[(offset + 1) & 0x3fff] = 'E';
+            board->buffer.bytes[(offset + 2) & 0x3fff] = 'C';
+            board->buffer.bytes[(offset + 511) & 0x3fff] = (uint8_t)-('S' + 'E' + 'C');
+            board->map_delivered = true;
+        }
+        return 0x40;
+    }
+    if (board->map_read_active && address == 0x407f && board->media_header_bytes < 5) {
+        unsigned index = board->media_header_bytes++;
+        return index ? board->shadow[0x40e5 - index] : 0;
+    }
     if (board->map_mailbox && address >= 0xc000 && address <= 0xc005)
         return esdi_mca_mailbox_read(&board->mailbox, address - 0xc000);
     if (board->map_ecc && (address == 0x4072 || address == 0x4073))
@@ -48,6 +149,19 @@ esdi_mca_board_write(struct em8051 *cpu, uint16_t address, uint8_t value)
 {
     esdi_mca_board_t *board = (esdi_mca_board_t *)cpu;
     board->shadow[address] = value;
+    if (!board->map_read_active && board->drive_lines_enabled && !board->missing_complete
+        && address == 0x4079 && value == 0x17 && board->shadow[0x4078] == 0x16
+        && esdi_mca_drive_selected(board)) {
+        unsigned unit = esdi_mca_drive_index(cpu->mSFR[REG_P1]);
+        if (board->drives[unit].cylinders > 3
+            && board->drives[unit].cylinder == board->drives[unit].cylinders - 3) {
+            board->map_read_active = true;
+            board->map_delivered = false;
+            board->media_header_bytes = 0;
+        }
+    }
+    if (address == 0x4052 && value == 0)
+        board->map_read_active = false;
     if (board->map_mailbox && address >= 0xc000 && address <= 0xc005)
         esdi_mca_mailbox_write(&board->mailbox, address - 0xc000, value);
     if (board->map_buffer && (address >> 8) == 0x40)

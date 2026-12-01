@@ -117,6 +117,7 @@ typedef struct esdi_t {
     esdi_mca_board_t *board;
     uint8_t firmware_rom[16384];
     int firmware_booting;
+    bool firmware_missing_complete;
     int firmware_eoi_pending;
     uint8_t firmware_irq_line;
     int8_t dma;
@@ -1227,11 +1228,10 @@ esdi_firmware_p1(struct em8051 *cpu, UNUSED(uint8_t address))
     if (!board->drive_lines_enabled)
         return pins;
 
-    /* Initial fault model: selected drives assert Ready but withhold
-       Command Complete. Uninstalled drives assert neither input. */
-    bool ready = ((pins & 0x40) && board->drive_present[0])
-              || ((pins & 0x80) && board->drive_present[1]);
-    return (pins & ~0x13) | (ready ? 0x10 : 0);
+    bool ready = esdi_mca_drive_selected(board);
+    unsigned unit = esdi_mca_drive_index(pins);
+    return (pins & ~0x13) | (ready ? 0x10 : 0)
+         | (ready && !board->missing_complete ? 1 << unit : 0);
 }
 
 static uint8_t
@@ -1239,7 +1239,21 @@ esdi_firmware_p3(struct em8051 *cpu, UNUSED(uint8_t address))
 {
     esdi_mca_board_t *board = (esdi_mca_board_t *)cpu;
     uint8_t pins = (cpu->mSFR[REG_P3] & ~4) | (board->mailbox.attention_pending ? 4 : 0);
-    return board->drive_lines_enabled ? pins & ~0x19 : pins;
+    if (!board->drive_lines_enabled)
+        return pins;
+    pins &= ~0x19;
+    if ((pins & 0x20) && !board->missing_complete && esdi_mca_drive_selected(board)) {
+        pins |= 0x10;
+        if (board->serial_reply_pending && board->serial_bit >= 18 && board->serial_bit <= 34)
+            pins |= (board->serial_reply >> (34 - board->serial_bit)) & 1;
+    }
+    return pins;
+}
+
+static void
+esdi_firmware_p3_write(struct em8051 *cpu, UNUSED(uint8_t address))
+{
+    esdi_mca_serial_write((esdi_mca_board_t *)cpu, cpu->mSFR[REG_P3]);
 }
 
 static void
@@ -1275,8 +1289,14 @@ esdi_firmware_reset(esdi_t *dev)
     esdi_mca_board_init(dev->board, dev->firmware_rom);
     dev->board->cpu.sfrread[REG_P1] = esdi_firmware_p1;
     dev->board->cpu.sfrread[REG_P3] = esdi_firmware_p3;
-    for (unsigned index = 0; index < 2; index++)
+    dev->board->cpu.sfrwrite[REG_P3] = esdi_firmware_p3_write;
+    dev->board->missing_complete = dev->firmware_missing_complete;
+    for (unsigned index = 0; index < 2; index++) {
         dev->board->drive_present[index] = dev->drives[index].present;
+        dev->board->drives[index].cylinders = dev->drives[index].tracks;
+        dev->board->drives[index].heads = dev->drives[index].hpc;
+        dev->board->drives[index].sectors = dev->drives[index].spt;
+    }
     dev->firmware_booting = 1;
     dev->firmware_eoi_pending = 0;
     esdi_firmware_irq(dev);
@@ -1749,6 +1769,7 @@ esdi_init(UNUSED(const device_t *info))
         return (NULL);
 
     if (info->local & ESDI_IS_FIRMWARE) {
+        dev->firmware_missing_complete = device_get_config_int("missing_complete") != 0;
         FILE *rom = rom_fopen(ESDI_MCU_ROM, "rb");
         if (!rom) {
             free(dev);
@@ -1940,6 +1961,16 @@ esdi_firmware_available(void)
     return esdi_available() && rom_present(ESDI_MCU_ROM);
 }
 
+static const device_config_t esdi_firmware_config[] = {
+    {
+        .name = "missing_complete",
+        .description = "Withhold drive Command Complete",
+        .type = CONFIG_BINARY,
+        .default_int = 0
+    },
+    { .type = CONFIG_END }
+};
+
 const device_t esdi_firmware_device = {
     .name          = "IBM ESDI Adapter/A (Firmware, Experimental)",
     .internal_name = "esdi_firmware_mca",
@@ -1947,5 +1978,6 @@ const device_t esdi_firmware_device = {
     .local         = ESDI_IS_FIRMWARE,
     .init          = esdi_init,
     .close         = esdi_close,
-    .available     = esdi_firmware_available
+    .available     = esdi_firmware_available,
+    .config        = esdi_firmware_config
 };
