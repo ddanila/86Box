@@ -4,6 +4,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "../../src/disk/emu8051/emu8051.h"
 
 static int observed;
@@ -69,6 +70,39 @@ test_paging(void)
     return paging_writes == 2 && cpu.mSFR[REG_ACC] == 0x5a ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+/* Negative control for the ASIC model: ordinary RAM cannot produce the
+ * diagnostic readback. Record the bus sequence from a genuine ROM reset. */
+static uint8_t shadow[65536];
+static unsigned diagnostic_writes;
+static int diagnostic_read;
+static uint8_t control_history[2];
+
+static void
+shadow_write(struct em8051 *cpu, uint16_t address, uint8_t value)
+{
+    shadow[address] = value;
+    if (address >= 0x4074 && address <= 0x4077)
+        diagnostic_writes |= 1u << (address - 0x4074);
+    if (address == 0x4071) {
+        control_history[0] = control_history[1];
+        control_history[1] = value;
+    }
+    if (address >= 0x4071 && address <= 0x4077)
+        printf("PC=%04x W %04x=%02x\n", cpu->mPC, address, value);
+}
+
+static uint8_t
+shadow_read(struct em8051 *cpu, uint16_t address)
+{
+    uint8_t value = shadow[address];
+    if (address == 0x4072) {
+        printf("PC=%04x R %04x=%02x DPL=%02x\n", cpu->mPC, address,
+               value, cpu->mSFR[REG_DPL]);
+        diagnostic_read = 1;
+    }
+    return value;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -76,7 +110,8 @@ main(int argc, char **argv)
     struct em8051 cpu = {0};
     if (argc == 1)
         return test_paging();
-    if (argc != 2)
+    const int trace_asic = argc == 3 && strcmp(argv[2], "--trace-asic") == 0;
+    if (argc != 2 && !trace_asic)
         return EXIT_FAILURE;
     FILE *f = fopen(argv[1], "rb");
     if (!f)
@@ -88,6 +123,22 @@ main(int argc, char **argv)
 
     cpu.mCodeMem = rom;
     cpu.mCodeMemMaxIdx = sizeof(rom) - 1;
+    if (trace_asic) {
+        cpu.xread = shadow_read;
+        cpu.xwrite = shadow_write;
+        reset(&cpu, false);
+        for (unsigned cycle = 0; cycle < 10000000 && !diagnostic_read; cycle++) {
+            if (cpu.mPC >= sizeof(rom))
+                return EXIT_FAILURE;
+            tick(&cpu);
+        }
+        return diagnostic_read && cpu.mPC == 0x10f9
+            && cpu.mSFR[REG_DPL] == 0xab && cpu.mSFR[REG_ACC] == 0
+            && diagnostic_writes == 0x0f
+            && memcmp(shadow + 0x4074, "\x55\x55\x55\x55", 4) == 0
+            && control_history[0] == 0xc0 && control_history[1] == 0xc2
+            ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     cpu.xread = bus_read;
     cpu.xwrite = bus_write;
     reset(&cpu, false);
