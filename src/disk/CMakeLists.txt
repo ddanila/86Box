@@ -29,6 +29,9 @@ add_library(hdd OBJECT
     hdc_xta_ps1.c
     hdc_esdi_at.c
     hdc_esdi_mca.c
+    emu8051/core.c
+    emu8051/opcodes.c
+    emu8051/disasm.c
     hdc_xtide.c
     hdc_ide.c
     hdc_ide_ali5213.c

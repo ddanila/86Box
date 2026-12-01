@@ -93,6 +93,7 @@ static const struct {
     { &pc98_sasi_device,                  HDD_BUS_SASI },
     /* MCA */
     { &esdi_ps2_device,                   HDD_BUS_ESDI },
+    { &esdi_firmware_device,              HDD_BUS_ESDI },
     { &st506_ps2_device,                  HDD_BUS_MFM  },  
     { &mcide_device                         },
     /* VLB */

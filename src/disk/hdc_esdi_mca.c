@@ -93,6 +93,13 @@
 
 #define ESDI_TIME       500.0
 
+#include "esdi_mca_board.h"
+
+#define ESDI_MCU_ROM "roms/hdd/esdi/15f6587.bin"
+#define ESDI_IS_FIRMWARE 0x40
+/* Provisional 12 MHz oscillator, 12 oscillator clocks per MCU cycle. */
+#define ESDI_MCU_SLICE 16
+
 #define ESDI_SLOT_MASK     0x07
 #define ESDI_IS_UPGRADE    0x10
 #define ESDI_IS_INTEGRATED 0x20
@@ -107,6 +114,11 @@ typedef struct esdi_drive_t {
 } drive_t;
 
 typedef struct esdi_t {
+    esdi_mca_board_t *board;
+    uint8_t firmware_rom[16384];
+    int firmware_booting;
+    int firmware_eoi_pending;
+    uint8_t firmware_irq_line;
     int8_t dma;
     int    base;
 
@@ -1208,12 +1220,73 @@ esdi_callback(void *priv)
 }
 
 static uint8_t
+esdi_firmware_p3(struct em8051 *cpu, UNUSED(uint8_t address))
+{
+    esdi_mca_board_t *board = (esdi_mca_board_t *)cpu;
+    return (cpu->mSFR[REG_P3] & ~4) | (board->mailbox.attention_pending ? 4 : 0);
+}
+
+static void
+esdi_firmware_irq(esdi_t *dev)
+{
+    if ((dev->basic_ctrl & CTRL_IRQ_ENA) && (dev->pos_regs[2] & 1)
+        && dev->board->mailbox.interrupt_pending)
+        picintlevel(1 << 14, &dev->firmware_irq_line);
+    else
+        picintclevel(1 << 14, &dev->firmware_irq_line);
+}
+
+static void
+esdi_firmware_tick(void *priv)
+{
+    esdi_t *dev = priv;
+    esdi_mca_mailbox_t *box = &dev->board->mailbox;
+    for (unsigned cycle = 0; cycle < ESDI_MCU_SLICE; cycle++) {
+        tick(&dev->board->cpu);
+        if (box->interrupt_pending) {
+            dev->firmware_booting = 0;
+            dev->firmware_eoi_pending = 1;
+        }
+    }
+    esdi_firmware_irq(dev);
+    timer_advance_u64(&dev->timer, ESDI_MCU_SLICE * TIMER_USEC);
+}
+
+static void
+esdi_firmware_reset(esdi_t *dev)
+{
+    esdi_mca_board_init(dev->board, dev->firmware_rom);
+    dev->board->cpu.sfrread[REG_P3] = esdi_firmware_p3;
+    dev->firmware_booting = 1;
+    dev->firmware_eoi_pending = 0;
+    esdi_firmware_irq(dev);
+    timer_set_delay_u64(&dev->timer, ESDI_MCU_SLICE * TIMER_USEC);
+}
+
+static uint8_t
 esdi_read(uint16_t port, void *priv)
 {
     esdi_t *dev = (esdi_t *) priv;
     uint8_t ret = 0x00;
 
     mca_feedback_set();
+
+    if (dev->board) {
+        esdi_mca_mailbox_t *box = &dev->board->mailbox;
+        if ((port & 7) == 2)
+            return (dev->firmware_booting || box->attention_pending ? STATUS_BUSY : 0)
+                 | (box->interrupt_pending ? STATUS_IRQ : 0)
+                 | (dev->firmware_eoi_pending ? STATUS_IRQ_PENDING : 0)
+                 | (box->status_full ? STATUS_STATUS_OUT_FULL : 0)
+                 | (box->command_full ? STATUS_CMD_IR_FULL : 0)
+                 | (box->control & STATUS_CMD_IN_PROGRESS);
+        if ((port & 7) == 3) {
+            box->interrupt_pending = false;
+            esdi_firmware_irq(dev);
+            return box->interrupt_status;
+        }
+        return 0xff;
+    }
 
     switch (port & 7) {
         case 2: /*Basic status register*/
@@ -1243,6 +1316,34 @@ esdi_write(uint16_t port, uint8_t val, void *priv)
     mca_feedback_set();
 
     esdi_mca_log("ESDI: wr(%04x, %02x)\n", port & 7, val);
+
+    if (dev->board) {
+        esdi_mca_mailbox_t *box = &dev->board->mailbox;
+        if ((port & 7) == 2) {
+            old = dev->basic_ctrl;
+            dev->basic_ctrl = val;
+            if (val & CTRL_RESET) {
+                timer_stop(&dev->timer);
+                dev->firmware_booting = 1;
+                dev->firmware_eoi_pending = 0;
+                box->interrupt_pending = false;
+            } else if (old & CTRL_RESET) {
+                esdi_firmware_reset(dev);
+            }
+            esdi_firmware_irq(dev);
+        } else if ((port & 7) == 3 && !box->attention_pending
+                   && !(dev->basic_ctrl & CTRL_RESET)) {
+            box->attention = val;
+            box->attention_pending = true;
+            if ((val & 15) == 2) {
+                dev->firmware_eoi_pending = 0;
+                box->interrupt_pending = false;
+                box->status_full = false;
+                esdi_firmware_irq(dev);
+            }
+        }
+        return;
+    }
 
     switch (port & 7) {
         case 2: /*Basic control register*/
@@ -1396,6 +1497,14 @@ esdi_readw(uint16_t port, void *priv)
 
     mca_feedback_set();
 
+    if (dev->board) {
+        esdi_mca_mailbox_t *box = &dev->board->mailbox;
+        if ((port & 7) != 0 || !box->status_full)
+            return 0xffff;
+        box->status_full = false;
+        return box->status;
+    }
+
     switch (port & 7) {
         case 0: /*Status Interface Register*/
             if (dev->status_pos >= dev->status_len) {
@@ -1425,6 +1534,15 @@ esdi_writew(uint16_t port, uint16_t val, void *priv)
     mca_feedback_set();
 
     esdi_mca_log("ESDI: wrw(%04x, %04x)\n", port & 7, val);
+
+    if (dev->board) {
+        esdi_mca_mailbox_t *box = &dev->board->mailbox;
+        if ((port & 7) == 0 && !box->command_full && !(dev->basic_ctrl & CTRL_RESET)) {
+            box->command = val;
+            box->command_full = true;
+        }
+        return;
+    }
 
     switch (port & 7) {
         case 0: /*Command Interface Register*/
@@ -1574,6 +1692,8 @@ esdi_mca_write(const uint16_t port, uint8_t val, void *priv)
         esdi_mca_log("ESDI: I/O=%04X, IRQ=14, DMA=%d, BIOS @%05X\n",
                      dev->base, dev->dma, dev->bios);
     }
+    if (dev->board)
+        esdi_firmware_irq(dev);
 }
 
 static uint8_t
@@ -1605,6 +1725,21 @@ esdi_init(UNUSED(const device_t *info))
     dev = calloc(1, sizeof(esdi_t));
     if (dev == NULL)
         return (NULL);
+
+    if (info->local & ESDI_IS_FIRMWARE) {
+        FILE *rom = rom_fopen(ESDI_MCU_ROM, "rb");
+        if (!rom) {
+            free(dev);
+            return NULL;
+        }
+        size_t size = fread(dev->firmware_rom, 1, sizeof(dev->firmware_rom), rom);
+        int valid = size == sizeof(dev->firmware_rom) && fgetc(rom) == EOF && !ferror(rom);
+        fclose(rom);
+        if (!valid || !(dev->board = calloc(1, sizeof(*dev->board)))) {
+            free(dev);
+            return NULL;
+        }
+    }
 
     /* Mark as unconfigured. */
     dev->irq_status = 0xff;
@@ -1683,6 +1818,12 @@ esdi_init(UNUSED(const device_t *info))
     } else
         mca_add(esdi_mca_read, esdi_mca_write, esdi_mca_feedb, NULL, dev);
 
+    if (dev->board) {
+        timer_add(&dev->timer, esdi_firmware_tick, dev, 0);
+        esdi_firmware_reset(dev);
+        return dev;
+    }
+
     /* Mark for a reset. */
     dev->in_reset = 1;
     dev->status = STATUS_BUSY;
@@ -1699,6 +1840,12 @@ esdi_close(void *priv)
 {
     esdi_t        *dev = (esdi_t *) priv;
     const drive_t *drive;
+
+    if (dev->board) {
+        timer_stop(&dev->timer);
+        picintclevel(1 << 14, &dev->firmware_irq_line);
+        free(dev->board);
+    }
 
     dev->drives[0].present = dev->drives[1].present = 0;
 
@@ -1763,4 +1910,20 @@ const device_t esdi_ps2_device = {
     .speed_changed = NULL,
     .force_redraw  = NULL,
     .config        = NULL
+};
+
+static int
+esdi_firmware_available(void)
+{
+    return esdi_available() && rom_present(ESDI_MCU_ROM);
+}
+
+const device_t esdi_firmware_device = {
+    .name          = "IBM ESDI Adapter/A (Firmware, Experimental)",
+    .internal_name = "esdi_firmware_mca",
+    .flags         = DEVICE_MCA,
+    .local         = ESDI_IS_FIRMWARE,
+    .init          = esdi_init,
+    .close         = esdi_close,
+    .available     = esdi_firmware_available
 };
