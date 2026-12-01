@@ -477,7 +477,8 @@ bool tick(struct em8051 *aCPU)
         if (is_idle) {
             aCPU->mTickDelay = 1;
         } else {
-            aCPU->mTickDelay = aCPU->op[aCPU->mCodeMem[aCPU->mPC & (aCPU->mCodeMemMaxIdx)]](aCPU);
+            /* Opcode handlers return cycles beyond the execution cycle. */
+            aCPU->mTickDelay = 1 + aCPU->op[aCPU->mCodeMem[aCPU->mPC & (aCPU->mCodeMemMaxIdx)]](aCPU);
         }
         ticked = true;
         // update parity bit

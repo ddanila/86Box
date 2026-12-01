@@ -7,6 +7,7 @@
 #include <string.h>
 #include "../../src/disk/emu8051/emu8051.h"
 #include "../../src/disk/esdi_mca_ecc.h"
+#include "../../src/disk/esdi_mca_buffer.h"
 
 static int observed;
 static int expected;
@@ -80,11 +81,15 @@ static int diagnostic_failure;
 static uint8_t control_history[2];
 static esdi_mca_ecc_t ecc;
 static int model_ecc;
+static int model_buffer;
+static esdi_mca_buffer_t sector_buffer;
 
 static void
 shadow_write(struct em8051 *cpu, uint16_t address, uint8_t value)
 {
     shadow[address] = value;
+    if (model_buffer && (address >> 8) == 0x40)
+        esdi_mca_buffer_write(&sector_buffer, address & 0xff, value);
     if (model_ecc && address >= 0x4071 && address <= 0x4077)
         esdi_mca_ecc_write(&ecc, address - 0x4070, value);
     if (address >= 0x4074 && address <= 0x4077)
@@ -102,6 +107,8 @@ shadow_read(struct em8051 *cpu, uint16_t address)
 {
     if (model_ecc && (address == 0x4072 || address == 0x4073))
         return esdi_mca_ecc_read(&ecc, address - 0x4070);
+    if (model_buffer && address == 0x4070)
+        return esdi_mca_buffer_read(&sector_buffer);
     uint8_t value = shadow[address];
     if (address == 0x4072) {
         printf("PC=%04x R %04x=%02x DPL=%02x\n", cpu->mPC, address,
@@ -123,6 +130,8 @@ main(int argc, char **argv)
         return test_paging();
     const int trace_asic = argc == 3 && strcmp(argv[2], "--trace-asic") == 0;
     model_ecc = argc == 3 && strcmp(argv[2], "--test-ecc") == 0;
+    model_buffer = argc == 3 && strcmp(argv[2], "--test-board-post") == 0;
+    model_ecc |= model_buffer;
     if (argc != 2 && !trace_asic && !model_ecc)
         return EXIT_FAILURE;
     FILE *f = fopen(argv[1], "rb");
@@ -143,7 +152,15 @@ main(int argc, char **argv)
         for (unsigned cycle = 0; cycle < 10000000; cycle++) {
             if (cpu.mPC >= sizeof(rom))
                 return EXIT_FAILURE;
-            if (model_ecc && cpu.mPC == 0x0c5c) {
+            if (model_buffer && cpu.mPC == 0x0c74) {
+                puts("Firmware passed local board POST");
+                return EXIT_SUCCESS;
+            }
+            if (model_buffer && cpu.mPC == 0x0d05) {
+                fprintf(stderr, "Board POST failed: %02x\n", cpu.mSFR[REG_ACC]);
+                return EXIT_FAILURE;
+            }
+            if (model_ecc && !model_buffer && cpu.mPC == 0x0c5c) {
                 printf("ECC POST vectors returned carry=%u\n", cpu.mSFR[REG_PSW] >> 7);
                 return (cpu.mSFR[REG_PSW] & 0x80) ? EXIT_FAILURE : EXIT_SUCCESS;
             }
